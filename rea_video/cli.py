@@ -939,6 +939,41 @@ def cmd_memory(args) -> int:
     return 0
 
 
+def cmd_api(args) -> int:
+    """Call one operation of the public API (the same contract the MCP server exposes).
+
+    `rea-video api <op> --arg value` -> one JSON object on stdout, the same envelope the MCP
+    tools return. Parameters come in as `--key value` or `--key=value`; booleans are `--flag`
+    (true) or `--flag=false`.
+    """
+    from . import api
+
+    params: dict = {}
+    pending: list[str] = list(args.params or [])
+    while pending:
+        item = pending.pop(0)
+        if "=" in item:
+            key, value = item.split("=", 1)
+        elif item.startswith("--") and pending:
+            key, value = item, pending.pop(0)
+        else:
+            key, value = item, None
+        key = key.strip().lstrip("-").replace("-", "_")
+        if value is None:
+            params[key] = True  # a bare --flag means true
+        elif value.lower() in ("true", "false"):
+            params[key] = value.lower() == "true"
+        else:
+            params[key] = value
+    if args.op == "list":
+        print(json.dumps({"ok": True, "op": "list", "data": {"operations": api.list_operations()}},
+                         ensure_ascii=False, indent=2))
+        return 0
+    result = api.call(args.op, params)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return api.exit_code_for(result)
+
+
 def _cli_lang(argv: list[str] | None) -> str | None:
     """CLI language: an explicit --lang, then $REA_VIDEO_LANG, then prefs lang."""
     from .memory import pref
@@ -1181,6 +1216,12 @@ def main(argv: list[str] | None = None) -> int:
     me = sub.add_parser("memory", help="看记住了什么：偏好、常见纠正类型；可导出为评测样本")
     me.add_argument("--export-labels", metavar="YAML")
     me.set_defaults(func=cmd_memory)
+
+    ap_ = sub.add_parser("api", help="按对外接口契约调一个操作（给其他智能体用；返回统一 JSON）")
+    ap_.add_argument("op", help="操作名；`rea-video api list` 列出全部操作")
+    ap_.add_argument("params", nargs=argparse.REMAINDER,
+                     help="参数，--key value 或 --key=value 形式")
+    ap_.set_defaults(func=cmd_api)
 
     for sp in sub.choices.values():  # also accept `rea-video decompose x.mp4 --env-file ...` and `<cmd> --lang en`
         sp.add_argument("--env-file", default=argparse.SUPPRESS, help=argparse.SUPPRESS)

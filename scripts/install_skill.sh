@@ -116,3 +116,7 @@ for dir in "${targets[@]}"; do
   echo "linked $dest"
 done
 echo "done. 试试：rea-video --help"
+echo ""
+echo "要让别的智能体直接调工具（而不是靠 skill 跑命令），可以再装 MCP 依赖并注册服务："
+echo "  ${PY} -m pip install -e '$ROOT[mcp]'"
+echo "  然后把 scripts/rea_video_mcp.py 注册成 MCP server（stdio）。用法见 docs/api.md。"

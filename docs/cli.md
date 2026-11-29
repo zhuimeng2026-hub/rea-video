@@ -124,6 +124,7 @@ rea-video capsule-draft out/ref/breakdown.json --capsule-root $CC --capsule-name
 | `remake` / `assemble` | 转交 capsule-cinema 拼回成片并验收 |
 | `remake-run JOBS [--dry-run] [--only G2\|2,5\|shot_002] [--capsule-root]` | 转交 capsule-cinema 执行复刻任务（会计费）；有任务没生成出视频时退出码非 0 |
 | `capsule-draft breakdown.json` | 生成 capsule-cinema 胶囊草稿 |
+| `api <op> [--参数 值]` | 按对外接口契约调一个操作，返回统一 JSON 信封（`{"ok": true, "op": ..., "data": ...}`，失败时 `error.code` 是稳定错误码）；`rea-video api list` 列出全部 17 个操作和参数。这套契约和 MCP 服务（`scripts/rea_video_mcp.py`）共用，详见 [api.md](api.md) |
 
 ## 工作流（设计目标；目前完成到拆解和 AI 镜头复刻）
 
