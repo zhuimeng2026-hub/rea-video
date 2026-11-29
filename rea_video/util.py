@@ -298,7 +298,8 @@ def _fast_cores() -> int | None:
     if sys.platform == "darwin":
         for key in ("hw.perflevel0.physicalcpu", "hw.physicalcpu"):
             try:
-                n = int(subprocess.run(["sysctl", "-n", key], capture_output=True, text=True, timeout=2).stdout.strip())
+                n = int(subprocess.run(["sysctl", "-n", key], capture_output=True, text=True, timeout=2,
+                                       encoding="utf-8", errors="replace").stdout.strip())
                 if n > 0:
                     return n
             except (OSError, ValueError, subprocess.SubprocessError):

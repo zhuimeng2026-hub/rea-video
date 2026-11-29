@@ -200,7 +200,8 @@ class Redraw:
 
 def _has_ass() -> bool:
     try:
-        r = subprocess.run(["ffmpeg", "-hide_banner", "-filters"], capture_output=True, text=True)
+        r = subprocess.run(["ffmpeg", "-hide_banner", "-filters"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace")
         return " ass " in r.stdout
     except OSError:
         return False

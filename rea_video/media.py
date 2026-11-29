@@ -27,7 +27,8 @@ def passthrough_args() -> list[str]:
     global _PASSTHROUGH
     if _PASSTHROUGH is None:
         try:
-            out = subprocess.run(["ffmpeg", "-hide_banner", "-version"], capture_output=True, text=True).stdout
+            out = subprocess.run(["ffmpeg", "-hide_banner", "-version"], capture_output=True, text=True,
+                                 encoding="utf-8", errors="replace").stdout
             import re as _re
             m = _re.search(r"ffmpeg version n?(\d+)\.(\d+)", out)
             major, minor = (int(m.group(1)), int(m.group(2))) if m else (7, 0)
@@ -46,7 +47,8 @@ def require_tools(tools: tuple[str, ...] = ("ffmpeg", "ffprobe")) -> None:
 def ffprobe(path: str | Path) -> dict:
     cmd = ["ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", str(path)]
     try:
-        out = subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+        out = subprocess.run(cmd, check=True, capture_output=True, text=True,
+                             encoding="utf-8", errors="replace").stdout
     except subprocess.CalledProcessError as exc:  # pragma: no cover - depends on file
         raise MediaError(f"ffprobe failed: {exc.stderr.strip()}") from exc
     return json.loads(out)
@@ -57,7 +59,8 @@ def duration_s(path: str | Path) -> float:
     cmd = ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "format=duration:stream=duration",
            "-of", "json", str(path)]
     try:
-        data = json.loads(subprocess.run(cmd, check=True, capture_output=True, text=True).stdout or "{}")
+        data = json.loads(subprocess.run(cmd, check=True, capture_output=True, text=True,
+                                         encoding="utf-8", errors="replace").stdout or "{}")
     except (subprocess.CalledProcessError, OSError, ValueError):
         return 0.0
     for v in (data.get("format", {}).get("duration"), *(s.get("duration") for s in data.get("streams") or [])):
@@ -168,7 +171,8 @@ def frame_times(path: str | Path, n: int, fps: float) -> np.ndarray | None:
         return None
     try:
         out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time",
-                              "-of", "csv=p=0", str(path)], capture_output=True, text=True, timeout=120).stdout
+                              "-of", "csv=p=0", str(path)], capture_output=True, text=True, timeout=120,
+                              encoding="utf-8", errors="replace").stdout
         pts = sorted(float(x.strip().rstrip(",")) for x in out.split() if x.strip().rstrip(",") not in ("", "N/A"))
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
