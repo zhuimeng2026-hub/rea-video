@@ -441,6 +441,7 @@ def op_start_breakdown(params: dict[str, Any]) -> dict[str, Any]:
         "status": "running",
         "video": str(video),
         "out_dir": str(out),
+        "started": job["started"],  # 客户端据此立刻显示已运行时长
         "log": str(log_path),
         "next": "Poll get_job with this job_id until status is 'completed' or 'failed'.",
     }
