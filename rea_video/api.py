@@ -485,6 +485,8 @@ def op_get_job(params: dict[str, Any]) -> dict[str, Any]:
     result = {k: job.get(k) for k in ("id", "status", "video", "out", "exit_code", "started", "finished", "error", "summary")}
     result["log_tail"] = tail_log(job.get("log", ""))
     result["artifacts"] = _artifacts(Path(job.get("out", "")))
+    out_dir = job.get("out")
+    result["progress"] = _job_progress(job, Path(out_dir)) if out_dir else 8
     return result
 
 
@@ -531,6 +533,58 @@ def _artifacts(out: Path) -> dict[str, Any]:
         if shots_dir.is_dir():
             found["pack_shot_files"] = len(list(shots_dir.glob("*.md")))
     return found
+
+
+# 每完成一步就落一个产物；这些产物就是“走到哪了”的唯一证据。
+# 百分比是相对耗时给的，只求单调、能看出在动，不追求精确。
+# 用通配符而不是目录：重跑时文件是被覆盖写的，目录本身的 mtime 不会变。
+_PROGRESS_LADDER: tuple[tuple[str, int], ...] = (
+    ("shots/*_first.jpg", 40),   # 镜头切完，首尾帧落地
+    ("frames/*", 55),            # 逐镜头抽帧/OCR
+    ("stems/vocals.wav", 68),    # 人声/配乐分离完
+    ("video/*.md", 85),          # 包装层
+    ("packaging/*", 85),
+    ("report.html", 95),
+)
+
+
+def _job_progress(job: dict[str, Any], out: Path) -> int:
+    """这个任务已经走到百分之几。
+
+    输出目录是按视频名共用的，里面可能还留着上一次运行的产物；只看“文件存在”
+    会让新任务一启动就显示接近完成。所以只认 mtime 不早于 started 的产物。
+    """
+    if job.get("status") == "completed":
+        return 100
+    started = job.get("started")
+    since = float(started) if isinstance(started, (int, float)) else 0.0
+    progress = 8
+    for pattern, pct in _PROGRESS_LADDER:
+        try:
+            for p in out.glob(pattern):
+                if p.is_file() and p.stat().st_mtime >= since - 1.0:
+                    progress = max(progress, pct)
+                    break
+        except OSError:  # 任务正在写，stat 偶发失败不该让查询整个失败
+            continue
+    # 逐镜头分析是耗时最长的一段（几十秒）。只靠里程碑会让进度在 68% 上停住，
+    # 所以按“已分析镜头 / 总镜头”把它摊开。
+    try:
+        total = len(list(out.glob("shots/*_first.jpg")))
+        done = 0
+        if total:
+            for p in out.glob("shots/*_elements.jpg"):
+                try:
+                    if p.stat().st_mtime >= since - 1.0:
+                        done += 1
+                except OSError:
+                    continue
+        # 一个镜头都还没分析完时不能抬进度：那只是上一次运行留下的文件。
+        if done:
+            progress = max(progress, 40 + min(45, int(45 * done / total)))
+    except OSError:
+        pass
+    return progress
 
 
 def op_get_breakdown(params: dict[str, Any]) -> dict[str, Any]:
