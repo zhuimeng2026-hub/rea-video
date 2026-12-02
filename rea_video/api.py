@@ -394,6 +394,15 @@ def op_start_breakdown(params: dict[str, Any]) -> dict[str, Any]:
     video = resolve_path(_require(params, "video_path"), must_exist=True)
     lang = _as_choice(params, "lang", LANGS, "zh") or "zh"
     vlm = _as_bool(params, "vlm", False)
+    if vlm:  # fail here, in the contract, rather than in a job that only dies in the CLI's _vlm_client
+        from .vlm import make_client
+
+        if make_client() is None:
+            raise ApiError(E_INVALID_ARG, U("vlm=true 需要先配好 VLM：设置 GEMINI_API_KEY，或 REA_VLM_BASE_URL / "
+                                            "REA_VLM_API_KEY / REA_VLM_MODEL；也可以先调 capabilities 看 vlm 字段",
+                                            "vlm=true needs a configured VLM: set GEMINI_API_KEY, or REA_VLM_BASE_URL / "
+                                            "REA_VLM_API_KEY / REA_VLM_MODEL; call capabilities to check the vlm field"),
+                           argument="vlm")
     out = resolve_out_dir(params.get("out_dir"), project_root() / "out" / video.stem)
     out.mkdir(parents=True, exist_ok=True)
     extra = _as_str_list(params, "extra_args")
@@ -991,22 +1000,34 @@ def op_capabilities(params: dict[str, Any]) -> dict[str, Any]:
         report["media_tools_error"] = str(exc)
     else:
         report["media_tools"] = True
-    for mod, key in (("rapidocr_onnxruntime", "ocr"), ("rapidocr", "ocr"), ("sherpa_onnx", "asr")):
-        try:
-            __import__(mod)
+    # One probe per capability: the first module that imports wins, and a missing one must not stop the next
+    # capability being probed (a single loop over all of them reported ocr and silently never looked at asr).
+    for mods, key in ((("rapidocr_onnxruntime", "rapidocr"), "ocr"), (("sherpa_onnx",), "asr")):
+        for mod in mods:
+            try:
+                __import__(mod)
+            except Exception:  # noqa: BLE001  可选依赖，缺了就是没有
+                continue
             report[key] = True
             break
-        except Exception:  # noqa: BLE001
-            continue
-    else:
-        report.setdefault("ocr", False)
-        report.setdefault("asr", False)
+        else:
+            report[key] = False
+    # Report whether a run would actually read images, not merely that the variables parse: a caller reads this to
+    # decide whether to pass vlm=true, so "true" with no key set sends it into a job that dies in _vlm_client.
     try:
-        from .vlm import VLMConfig
+        from .vlm import VLMConfig, make_client
 
         cfg = VLMConfig.from_env()
-        report["vlm"] = True
-        report["vlm_model"] = getattr(cfg, "model", None)
+        client = make_client()
+        report["vlm"] = client is not None
+        if cfg is not None:  # REA_VLM_* endpoint: the models come from there
+            report["vlm_model"] = ",".join(cfg.models)
+        elif client is not None:  # Gemini's own API: the model is REA_GEMINI_MODEL or the built-in default
+            report["vlm_model"] = getattr(client, "model", None)
+        else:
+            report["vlm_model"] = None
+            report["vlm_error"] = ("no VLM configured: set GEMINI_API_KEY, or REA_VLM_BASE_URL / "
+                                   "REA_VLM_API_KEY / REA_VLM_MODEL")
     except Exception as exc:  # noqa: BLE001
         report["vlm"] = False
         report["vlm_error"] = str(exc)[:300]
