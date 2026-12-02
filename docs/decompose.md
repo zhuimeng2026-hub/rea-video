@@ -86,6 +86,49 @@ out/<name>/
   storyboard.jpg   分镜总览（按制作方式着色）
   shots/           每镜联系表、首帧、尾帧（首尾帧也是复刻输入）
   clips/, vlm_cache/  VLM 输入片段和缓存（仅 --vlm）
+  .cache/          中间结果缓存：重跑同一条视频时跳过最贵的三步（见下）。整目录随输出目录一起删，可以安全清空
+    video.json     视频指纹（size / mtime_ns / sha256 头部 64 MB / 时长 / 分辨率 / fps）
+    steps/         各步的条目和产物：
+      stems.json     人声分离的参数和产物路径（wav 本身仍在 stems/）
+      asr.json       语音识别 + 说话人的结果
+      ocr.json       整片 OCR 的汇总（items + step）
+      ocr.chunk_NNNN.json  整片 OCR 的分页结果，每 30 秒一页（取消后重跑只补剩下的页）
+      state.json     运行期状态，api 的进度按它算
+    README.txt     一行说明：可以安全删除
+```
+
+`.cache/` 不进 `videomd` 打包、不进 `report.html`、也不在 `api._artifacts()` 的产物清单里（固定名单，别改成遍历目录）。
+
+### 4.1 中间结果缓存
+
+三步最贵：人声分离（UVR）、语音识别 + 说话人（SenseVoice）、整片 OCR。它们的中间结果按「视频指纹 + 参数指纹 + 代码版本」写进 `<out>/.cache/steps/`，重跑时命中就跳过，没命中照旧全量跑。
+
+| 步骤 | 进键的参数 | 命中时跳过 |
+|---|---|---|
+| `stems` | UVR 模型名 + effects 模型名 + `STEM_VERSION` | `extract_stems()` |
+| `asr` | `--asr-lang`、人声轨还是全混音、ASR 模型目录名 + `ASR_VERSION` | `speech.transcribe()` + `speakers.diarize()` |
+| `ocr` | `--ocr-lang`、`OCR_FPS`、`MIN_CONF`、宽高、`OCR_MAX` + `OCR_VERSION` | `ocr_pass()` |
+
+报告语言（`--lang`）、VLM 设置、输出路径都**不**进键：换报告语言或把视频复制到别处，三步照样命中。
+`--no-stems` 会让 `asr` 的键从「人声轨」变成「全混音」：`stems` 跳过、`asr` 未命中、`ocr` 命中。
+
+**改算法必须 bump 版本号。** 改了分离 / 识别 / OCR 的算法或模型而没改对应模块里的 `STEM_VERSION` / `ASR_VERSION` / `OCR_VERSION`，重跑会拿到按旧算法算出来的缓存，且不会报错——只会得到一个看起来正常的错结果。版本号就在各步的参数里，加一就自动失效。
+
+几条纪律：
+
+- 缓存是纯优化：读缓存、写缓存出任何问题（磁盘满、权限、半截 JSON）都只 `LOG.warning` 一行然后全量跑，绝不让本来能跑通的拆解失败。
+- 写一律 `tmp + os.replace`；进程被杀留下 `*.part`，下次启动清掉。
+- 命中后还要校验产物：用户手删了 `stems/vocals.wav`，`stems` 就算未命中重算。
+- 没装 `.[asr]` 时**不查也不写** `asr.json`，免得把「没跑过」记成「跑过但没台词」。
+- OCR 分页的每一页开头都真读一帧（页内第二帧起恢复「与上一帧比对」的复用链）：跨页复用上一帧不可得，漏了这一条会出现「页首字幕整段丢失」。
+- 页也是**互相独立**的：任何一页都可以从缓存来。续跑时，已有页的结果直接用、没读过的页照常读，拼装结果与一次跑完逐字段一致。
+
+常用命令：
+
+```bash
+rea-video cache info <out>    # 各步是否已缓存、什么时候写的、占多少空间
+rea-video cache clear <out>   # 删掉 .cache/，打印释放的字节；产物照旧留着
+rea-video decompose <video> -o <out> --no-cache   # 这次全量重算，也不写 .cache
 ```
 
 `finalize()` 可以只用已存的特征和 VLM 回答重新分类：规则更新后不必重新解码视频，`rea-video eval` 会自动这样做。

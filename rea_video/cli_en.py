@@ -35,6 +35,11 @@ HELP = {
     "decompose.no_survey": "with VLM, skip the overview and close-up pass (use only the cut detector's cuts)",
     "decompose.no_stems": "skip voice / music separation (by default writes stems/original.wav, vocals.wav, music.wav)",
     "decompose.no_moments": "skip special moments (magic reveals, twists, climaxes, mistakes); with VLM they are searched by default, about 3-5 extra calls",
+    "decompose.no_cache": "do not reuse the last run's intermediate results (stem separation / speech recognition / whole-video OCR): recompute everything and write no .cache",
+
+    "cache": "inspect or delete a breakdown's intermediate results cache (.cache/), which is what lets a rerun skip the three most expensive steps",
+    "cache.action": "info: each step's cache state and size; clear: delete .cache/ and print the bytes freed",
+    "cache.out_dir": "decompose output directory",
 
     "stems": "only split the audio into original / vocals / music tracks",
     "stems.video": "input video or audio file",
