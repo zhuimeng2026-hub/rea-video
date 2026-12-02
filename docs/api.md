@@ -88,14 +88,21 @@ MCP 里失败会变成 `isError=true`，`message` 前面带错误码：`[not_fou
 | 操作 | 作用 |
 | --- | --- |
 | `probe_video` | 读容器元数据和来源线索。快，不做拆解——先用它确认文件能读。 |
-| `start_breakdown` | 启动完整拆解（后台跑）。返回 `job_id`。 |
-| `get_job` | 查任务状态、摘要、已产出的文件。 |
+| `start_breakdown` | 启动完整拆解（后台跑）。返回 `job_id` 和 `cache_dir`。 |
+| `get_job` | 查任务状态、进度、各步缓存命中情况、摘要、已产出的文件。 |
 | `list_jobs` | 列出所有后台任务。 |
 | `cancel_job` | 停掉正在跑的任务。 |
 | `get_breakdown` | 读拆解结果摘要（结论、逐镜分类和置信度、复刻方案、产物路径）。 |
 | `list_pack` | 列出拆片包里的文件和大概 token 数。 |
 | `get_pack` | 读拆片包里的一个文件。 |
 | `capabilities` | 看这次环境有没有 ffmpeg / OCR / ASR / VLM。 |
+
+### 缓存
+
+| 操作 | 作用 |
+| --- | --- |
+| `cache_info` | 看拆解目录的中间结果缓存：人声分离 / 语音识别 / 整片 OCR 各自是否已缓存、什么时候写的、占多少空间。 |
+| `cache_clear` | 删掉 `.cache/`（只删中间结果，产物照旧留着），返回释放的字节。 |
 
 ### 复核与纠错
 
@@ -195,6 +202,7 @@ Windows 上 `command` 是 `.venv\Scripts\python.exe`。
       "out_dir":    {"description": "输出目录；默认 out/<视频名>", "type": "string"},
       "lang":       {"description": "报告语言", "type": "string", "enum": ["zh", "en"], "default": "zh"},
       "vlm":        {"description": "是否启用多模态模型看画面（需要已配置的 VLM）", "type": "boolean", "default": false},
+      "no_cache":   {"description": "不复用上次的中间结果（人声分离 / 语音识别 / 整片 OCR），全量重算", "type": "boolean", "default": false},
       "extra_args": {"description": "额外的 decompose 参数，例如 [\"--no-stems\"]", "type": "array"}
     },
     "required": ["video_path"]
@@ -215,6 +223,11 @@ Windows 上 `command` 是 `.venv\Scripts\python.exe`。
 - **幂等**：除了 `correct_shot`（会记入记忆）和 `set_pref`，读类操作不改状态。
 - **`find_moments` 要调两次**：没配 VLM 时第一次返回 `status: "waiting"` 和要看的图，
   智能体看完把答案写进 waiting 文件，再调一次同样的操作就出结果。
+- **缓存是纯优化**：`<out_dir>/.cache/` 存着人声分离 / 语音识别 / 整片 OCR 的中间结果，重跑同一条视频
+  时跳过这三步（同视频同参数实测 150 s → 30 s）。默认开，`no_cache=true` 关。命中时产物是上次写的，
+  所以进度别看文件 mtime：`get_job` 的 `progress` 由 decompose 写的 `state.json` 算，`cache` 字段
+  给出 `stems` / `asr` / `ocr` 各自这次是 `hit` / `miss` / `partial` / `skipped` / `off`。
+  缓存出任何问题都降级为全量运行，不会让拆解失败。
 
 ---
 

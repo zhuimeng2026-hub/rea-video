@@ -208,12 +208,17 @@ def _decode(rec, samples: np.ndarray, streaming: bool) -> tuple[str, str, str, s
             emotion_tag(getattr(st.result, "emotion", "")), event_tag(getattr(st.result, "event", "")))
 
 
-def transcribe(audio: str | Path, language: str | None = None, threads: int = 2, turns: list[dict] | None = None) -> dict:
+def transcribe(audio: str | Path, language: str | None = None, threads: int = 2, turns: list[dict] | None = None,
+               cache_key: str | None = None, cached: dict | None = None) -> dict:
     """{"ok", "engine", "language", "lines": [{"start", "end", "text"}]}; ok=False with a reason when it cannot run.
     language: None follows --asr-lang ($REA_ASR_LANG, default auto); "bn" is the Bengali model, anything else is a hint
     for SenseVoice ("auto" lets it detect each line).
     turns: who speaks when (speakers.diarize). A stretch of speech is then cut where the speaker changes, so two
-    people answering each other without a pause become two lines, and every line carries its "speaker"."""
+    people answering each other without a pause become two lines, and every line carries its "speaker".
+    cache_key: this transcript's identity (stepcache); with a key the recognizer is still not imported on a hit.
+    cached: the transcript an earlier run of the same key wrote (the caller reads it out of the step cache)."""
+    if cached and cached.get("ok"):
+        return {**cached, "cache": {"state": "hit", "key": cache_key}}
     if not available():
         return {"ok": False, "reason": "not_installed"}
     x = extract_audio(audio, SR)
@@ -258,7 +263,7 @@ def transcribe(audio: str | Path, language: str | None = None, threads: int = 2,
         LOG.warning("speech recognition failed: %s", str(exc)[:200])
         return {"ok": False, "reason": f"{type(exc).__name__}: {str(exc)[:120]}"}
     return {"ok": True, "engine": engine, "language": "bn" if lang == "bn" else (max(set(langs), key=langs.count) if langs else ""),
-            "lines": lines}
+            "lines": lines, **({"cache": {"state": "miss", "key": cache_key}} if cache_key else {})}
 
 
 CJK = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]")

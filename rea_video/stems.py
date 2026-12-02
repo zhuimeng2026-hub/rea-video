@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import os
 import subprocess
+import time
 import uuid
 from pathlib import Path
 
@@ -31,6 +32,7 @@ WINDOW = (0.5 - 0.5 * np.cos(2 * np.pi * np.arange(N_FFT) / N_FFT)).astype(np.fl
 # threads per separation model, set from this machine (util.model_threads): the models run alongside the picture
 # analysis, and more threads than its full-speed cores only fight over them
 MODEL_THREADS = model_threads()
+STEM_VERSION = 1  # bump when the separation changes (model, post-processing): old cache entries must miss
 
 
 def models_dir() -> Path:
@@ -134,6 +136,47 @@ def separate(mix: np.ndarray, batch: int = 1) -> tuple[np.ndarray, np.ndarray]:
 
 def _db(x: np.ndarray) -> float:
     return float(20 * np.log10(np.sqrt(np.mean(x ** 2)) + 1e-9))
+
+
+def stem_files(out_dir: str | Path) -> dict[str, Path]:
+    out = Path(out_dir) / "stems"
+    return {"original": out / "original.wav", "vocals": out / "vocals.wav", "music": out / "music.wav",
+            "effects": out / "effects.wav"}
+
+
+def extract_stems_cached(path: str | Path, out_dir: str | Path, fp: dict, cache) -> dict:
+    """extract_stems, but a run with the same video and the same separation models reuses what the last one
+    wrote: the wav files stay where they are and the summary comes from <out>/.cache/steps/stems.json.
+
+    A hit is only taken when every file the entry names is still there (the user may delete vocals.wav); a
+    missing file is a miss and the separation runs again. `got["cache"]` says which it was."""
+    from .effects import MODEL_NAME as FX_MODEL
+    from . import stepcache
+
+    params = {"version": STEM_VERSION, "model": MODEL_NAME, "effects_model": FX_MODEL}
+    key = stepcache.step_key("stems", fp, params)
+    entry, why = cache.read_step("stems", key)
+    files = stem_files(out_dir)
+    if entry.get("key") == key and isinstance(entry.get("data"), dict):
+        got = dict(entry["data"])
+        named = [got.get(k) for k in ("original", "vocals", "music")]
+        if got.get("ok") and all(isinstance(v, str) and Path(v).is_file() for v in named):
+            LOG.info("cache hit: stems (%s, made %s)", _saved(entry), entry.get("made"))
+            return {**got, "files": {k: str(p) for k, p in files.items()}, "cache": {"state": "hit", "key": key, "made": entry.get("made")}}
+        LOG.info("cache miss: stems (%s)", "a file it wrote is gone" if got.get("ok") else (got.get("reason") or "not ok"))
+    else:
+        LOG.info("cache miss: stems (%s)", ("key changed: " + stepcache.diff(cache.stale_params("stems"), params))
+                 if why == "key changed" else why)
+    t = time.time()
+    got = extract_stems(path, out_dir)
+    if got.get("ok"):
+        cache.write_step("stems", key, params, {k: v for k, v in got.items() if k != "cache"}, cost_s=time.time() - t)
+    return {**got, "cache": {"state": "miss", "key": key}}
+
+
+def _saved(entry: dict) -> str:
+    cost = entry.get("cost_s")
+    return f"{cost:.1f}s saved" if isinstance(cost, (int, float)) else "no timing"
 
 
 def extract_stems(path: str | Path, out_dir: str | Path) -> dict:

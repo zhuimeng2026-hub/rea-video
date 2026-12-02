@@ -397,10 +397,13 @@ def op_start_breakdown(params: dict[str, Any]) -> dict[str, Any]:
     out = resolve_out_dir(params.get("out_dir"), project_root() / "out" / video.stem)
     out.mkdir(parents=True, exist_ok=True)
     extra = _as_str_list(params, "extra_args")
+    no_cache = _as_bool(params, "no_cache", False)
 
     args = ["decompose", str(video), "-o", str(out), "--lang", lang]
     if vlm:
         args.append("--vlm")
+    if no_cache:
+        args.append("--no-cache")
     args.extend(extra)
 
     job_id = uuid.uuid4().hex[:12]
@@ -441,6 +444,7 @@ def op_start_breakdown(params: dict[str, Any]) -> dict[str, Any]:
         "status": "running",
         "video": str(video),
         "out_dir": str(out),
+        "cache_dir": str(out / ".cache") if not no_cache else None,  # 中间结果落在这里，重跑靠它跳过最贵的三步
         "started": job["started"],  # 客户端据此立刻显示已运行时长
         "log": str(log_path),
         "next": "Poll get_job with this job_id until status is 'completed' or 'failed'.",
@@ -488,6 +492,7 @@ def op_get_job(params: dict[str, Any]) -> dict[str, Any]:
     result["artifacts"] = _artifacts(Path(job.get("out", "")))
     out_dir = job.get("out")
     result["progress"] = _job_progress(job, Path(out_dir)) if out_dir else 8
+    result["cache"] = _job_cache(Path(out_dir)) if out_dir else {}
     return result
 
 
@@ -554,10 +559,17 @@ def _job_progress(job: dict[str, Any], out: Path) -> int:
 
     输出目录是按视频名共用的，里面可能还留着上一次运行的产物；只看“文件存在”
     会让新任务一启动就显示接近完成。所以只认 mtime 不早于 started 的产物。
+
+    命中缓存时产物是上次写的（mtime 远早于 started），这条判据会把进度按在 8% 不动。
+    所以先读 decompose 写的 .cache/steps/state.json（每步开始 / 结束时更新），
+    读不到（老目录、刚开始、缓存关掉）再回退到上面那套 mtime 阶梯。
     """
     if job.get("status") == "completed":
         return 100
     started = job.get("started")
+    cached = _state_progress(out, job)
+    if cached is not None:
+        return cached
     since = float(started) if isinstance(started, (int, float)) else 0.0
     progress = 8
     for pattern, pct in _PROGRESS_LADDER:
@@ -586,6 +598,44 @@ def _job_progress(job: dict[str, Any], out: Path) -> int:
     except OSError:
         pass
     return progress
+
+
+def _state_progress(out: Path, job: dict[str, Any]) -> int | None:
+    """进度从 .cache/steps/state.json 来；那次状态不是本任务的（老状态 / 另一个任务）或读不到，返回 None。"""
+    try:
+        from .stepcache import read_state
+
+        state = read_state(out)
+    except Exception:  # noqa: BLE001  进度查询不能因为缓存文件坏了而失败
+        return None
+    if not isinstance(state, dict):
+        return None
+    progress = state.get("progress")
+    if isinstance(progress, bool) or not isinstance(progress, (int, float)):
+        return None
+    # 只认本任务写的状态：目录里的旧状态会把新任务的进度抬到接近完成
+    since = job.get("started")
+    began = state.get("job_started")
+    if isinstance(since, (int, float)) and isinstance(began, (int, float)) and began < since - 1.0:
+        return None
+    return int(max(8, min(99, progress)))
+
+
+def _job_cache(out: Path) -> dict[str, Any]:
+    """get_job 的 cache 字段：各步这次是命中还是重算（由 decompose 写进 state.json 的步骤状态）。"""
+    if not out or not Path(out).is_dir():
+        return {"stems": "off", "asr": "off", "ocr": "off"}
+    try:
+        from .stepcache import read_state
+
+        state = read_state(out)
+    except Exception:  # noqa: BLE001
+        state = {}
+    steps = state.get("steps") if isinstance(state.get("steps"), dict) else {}
+    got = {k: steps.get(k, "off") for k in ("stems", "asr", "ocr")}
+    if state.get("phase"):
+        got["phase"] = state["phase"]
+    return got
 
 
 def op_get_breakdown(params: dict[str, Any]) -> dict[str, Any]:
@@ -909,6 +959,24 @@ def op_set_pref(params: dict[str, Any]) -> dict[str, Any]:
     return {"key": key, "value": value, "prefs": load_prefs()}
 
 
+def op_cache_info(params: dict[str, Any]) -> dict[str, Any]:
+    """看一个拆解目录里的中间结果缓存：各步是否已缓存、什么时候写的、占多少空间。"""
+    out = resolve_path(_require(params, "out_dir"), must_exist=True, expect="dir")
+    from .stepcache import cache_info
+
+    return cache_info(out)
+
+
+def op_cache_clear(params: dict[str, Any]) -> dict[str, Any]:
+    """删掉一个拆解目录的 .cache（只删中间结果，产物照旧留着），返回释放的字节。"""
+    out = resolve_path(_require(params, "out_dir"), must_exist=True, expect="dir")
+    from .stepcache import of as cache_of
+
+    cache = cache_of(out)
+    freed = cache.clear()
+    return {"out_dir": str(out), "cache_dir": str(cache.root), "exists": cache.root.is_dir(), "freed_bytes": freed}
+
+
 def op_capabilities(params: dict[str, Any]) -> dict[str, Any]:
     """这次运行环境的能力：有没有 ffmpeg、装没装可选依赖、配没配 VLM。"""
     import shutil as _shutil
@@ -1072,15 +1140,17 @@ _register(Op(
     "启动一次完整拆解（后台跑，几分钟）。返回 job_id，用 get_job 查进度。",
     {"video_path": "视频路径（必填）", "out_dir": "输出目录，默认 out/<视频名>",
      "lang": "报告语言 zh / en，默认 zh", "vlm": "是否启用多模态模型看画面，默认 false",
+     "no_cache": "不复用上次的中间结果，全量重算，默认 false",
      "extra_args": "额外的 decompose 参数数组，如 [\"--no-stems\"]"},
     op_start_breakdown,
-    "job_id/status/out_dir/next",
+    "job_id/status/out_dir/cache_dir/next",
     long_running=True,
     schema={
         "video_path": _p("string", "视频路径（绝对路径，或相对项目根目录）", required=True),
         "out_dir": _p("string", "输出目录；默认 out/<视频名>"),
         "lang": _p("string", "报告语言", default="zh", enum=list(LANGS)),
         "vlm": _p("boolean", "是否启用多模态模型看画面（需要已配置的 VLM）", default=False),
+        "no_cache": _p("boolean", "不复用上次的中间结果（人声分离 / 语音识别 / 整片 OCR），全量重算；默认 false", default=False),
         "extra_args": _p("array", "额外的 decompose 参数，例如 [\"--no-stems\"]",
                          items={"type": "string"}),
     },
@@ -1090,7 +1160,7 @@ _register(Op(
     "查后台任务的进度、结果摘要和已产出的文件。",
     {"job_id": "任务 id（必填）"},
     op_get_job,
-    "status/exit_code/summary/artifacts/log_tail",
+    "status/progress/cache/exit_code/summary/artifacts/log_tail",
     schema={"job_id": _p("string", "start_breakdown 返回的任务 id", required=True)},
 ))
 _register(Op(
@@ -1107,6 +1177,22 @@ _register(Op(
     op_cancel_job,
     "job_id/status",
     schema={"job_id": _p("string", "要停掉的任务 id", required=True)},
+))
+_register(Op(
+    "cache_info",
+    "看一个拆解目录的中间结果缓存：人声分离 / 语音识别 / 整片 OCR 各自是否已缓存、什么时候写的、占多少空间。",
+    {"out_dir": "拆解输出目录（必填）"},
+    op_cache_info,
+    "exists/bytes/steps{stems,asr,ocr}",
+    schema={"out_dir": _p("string", "拆解输出目录（decompose 的 -o）", required=True)},
+))
+_register(Op(
+    "cache_clear",
+    "删掉一个拆解目录的中间结果缓存（.cache/）。产物照旧留着，下次拆解会重建，只是慢一些。",
+    {"out_dir": "拆解输出目录（必填）"},
+    op_cache_clear,
+    "freed_bytes/exists",
+    schema={"out_dir": _p("string", "拆解输出目录（decompose 的 -o）", required=True)},
 ))
 _register(Op(
     "get_breakdown",

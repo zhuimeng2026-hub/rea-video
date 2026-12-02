@@ -89,6 +89,49 @@ out/<name>/
   storyboard.jpg   Storyboard overview (colored by production method)
   shots/           Contact sheet, first frame and last frame per shot (first and last frames are also remake inputs)
   clips/, vlm_cache/  VLM input clips and cache (--vlm only)
+  .cache/          Intermediate results: a rerun of the same video skips the three most expensive steps (below). Goes away with the output directory; safe to empty
+    video.json     Video fingerprint (size / mtime_ns / sha256 of the first 64 MB / duration / size / fps)
+    steps/         One entry per step, plus what it produced:
+      stems.json     Stem separation parameters and the paths it wrote (the wav files stay in stems/)
+      asr.json       Speech recognition + speaker turns
+      ocr.json       Whole-video OCR summary (items + step)
+      ocr.chunk_NNNN.json  Whole-video OCR by page, 30 s each (a cancelled run only redoes the pages it missed)
+      state.json     Run-time state, which the API's progress reads
+    README.txt     One line: safe to delete
+```
+
+`.cache/` is not part of the `videomd` pack, not rendered into `report.html`, and not in `api._artifacts()` (a fixed list — do not turn it into a directory walk).
+
+### 4.1 Intermediate results cache
+
+Three steps dominate the cost: stem separation (UVR), speech recognition + speakers (SenseVoice) and whole-video OCR. Their intermediate results are written to `<out>/.cache/steps/` under a key of video fingerprint + parameters + code version; a rerun that hits skips the step, a miss runs it in full.
+
+| Step | In the key | Skipped on a hit |
+|---|---|---|
+| `stems` | UVR model + effects model + `STEM_VERSION` | `extract_stems()` |
+| `asr` | `--asr-lang`, vocal stem or full mix, ASR model directory + `ASR_VERSION` | `speech.transcribe()` + `speakers.diarize()` |
+| `ocr` | `--ocr-lang`, `OCR_FPS`, `MIN_CONF`, frame size, `OCR_MAX` + `OCR_VERSION` | `ocr_pass()` |
+
+The report language (`--lang`), the VLM settings and the output path are **not** in any key: switching the report language, or copying the video elsewhere, still hits all three.
+`--no-stems` moves the `asr` key from the vocal stem to the full mix: `stems` is skipped, `asr` misses, `ocr` hits.
+
+**Bump the version when the algorithm changes.** Change the separation, the recognizer or the OCR and leave `STEM_VERSION` / `ASR_VERSION` / `OCR_VERSION` alone, and a rerun gets results from the old algorithm without any error — just a normal-looking wrong answer. The version is a parameter of each step; adding one invalidates it.
+
+Rules:
+
+- The cache is a pure optimisation. Anything that goes wrong reading or writing it (disk full, permissions, half a JSON file) is one `LOG.warning` line and a full run: it must never fail a breakdown that would otherwise have worked.
+- Every write is `tmp + os.replace`; a killed process leaves `*.part`, swept at the next start.
+- A hit is checked against what it produced: delete `stems/vocals.wav` by hand and `stems` misses and runs again.
+- Without `.[asr]` installed, `asr.json` is neither read nor written — "never ran" must not look like "ran and found no speech".
+- The first frame of every OCR page is read for real (the reuse chain resumes at the page's second frame): the frame before it, from the previous page, is not available, and missing this brings back subtitles whole-page-lost at every page start.
+- Pages are also **independent**: any page may come from the cache. A resumed run uses the pages it has and reads the rest, and the assembled result equals a single uninterrupted pass field for field.
+
+Commands:
+
+```bash
+rea-video cache info <out>    # each step's cache state, when it was made, how much space it takes
+rea-video cache clear <out>   # delete .cache/ and print the bytes freed; the products stay
+rea-video decompose <video> -o <out> --no-cache   # this run recomputes everything and writes no .cache
 ```
 
 `finalize()` can reclassify from saved features and VLM answers alone: after a rule change there's no need to decode the video again, and `rea-video eval` does this automatically.

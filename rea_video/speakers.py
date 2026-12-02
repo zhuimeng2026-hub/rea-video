@@ -309,9 +309,14 @@ def _pitch(x: np.ndarray, ranges: list[tuple[float, float]]) -> dict:
     return {"f0_median_hz": round(med, 1), "gender_hint": "male" if med < 150 else ("female" if med > 200 else "uncertain")}
 
 
-def diarize(audio: str | Path, num_speakers: int | None = None, threads: int = 2) -> dict:
+def diarize(audio: str | Path, num_speakers: int | None = None, threads: int = 2, cache_key: str | None = None,
+            cached: dict | None = None) -> dict:
     """{"ok", "count", "speakers": [{"id", "seconds", "share", "turns", "first", ...}], "turns": [{"start", "end",
-    "speaker"}], "overlaps": [[start, end]]}; ok=False with a reason when it cannot run."""
+    "speaker"}], "overlaps": [[start, end]]}; ok=False with a reason when it cannot run.
+    cache_key / cached: as in speech.transcribe — the turns of the same key from an earlier run, done without
+    loading the segmentation models (and its per-speaker "tracks", written into the output dir, are rewritten)."""
+    if cached and cached.get("ok"):
+        return {**cached, "cache": {"state": "hit", "key": cache_key}}
     if not available():
         return {"ok": False, "reason": "not_installed"}
     x = extract_audio(audio, SR)
@@ -356,7 +361,8 @@ def diarize(audio: str | Path, num_speakers: int | None = None, threads: int = 2
                          # a few seconds in passing (a clip inside the video, a bystander): not one of the people who carry it
                          **({"minor": True} if secs < MINOR_S and secs / spoken < MINOR_SHARE else {})})
     return {"ok": True, "engine": "pyannote-segmentation-3.0 + 3D-Speaker CAM++ (sherpa-onnx)", "count": len(speakers),
-            "speakers": speakers, "turns": turns, "overlaps": overlaps(turns)}
+            "speakers": speakers, "turns": turns, "overlaps": overlaps(turns),
+            **({"cache": {"state": "miss", "key": cache_key}} if cache_key else {})}
 
 
 def name_speakers(who: dict, lines: list[dict]) -> None:

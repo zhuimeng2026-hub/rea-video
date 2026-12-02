@@ -129,15 +129,25 @@ def decode_fingerprint() -> str:
 def decompose(video: str | Path, out_dir: str | Path, *, use_vlm: bool = False, whole_vlm: bool = True,
               ocr: bool = True, workers: int = 3, engine: str | None = None, max_shots_vlm: int = 60,
               platform_meta: dict | None = None, stems: bool = True, memory: bool = True, packaging: bool = True, asr: bool = True,
-              lang: str = "zh", speakers: bool = True, survey: bool = True, moments: bool = True) -> dict:
+              lang: str = "zh", speakers: bool = True, survey: bool = True, moments: bool = True,
+              cache: bool = True) -> dict:
     lang = set_lang(lang)
     require_tools()
     t0 = time.time()
     video = Path(video).expanduser().resolve()
     out = Path(out_dir).expanduser().resolve()
     (out / "shots").mkdir(parents=True, exist_ok=True)
+    # intermediate results of the three expensive steps live in <out>/.cache: a rerun with the same video and
+    # the same parameters skips them. cache=False only turns it off; nothing else in the run changes.
+    from . import stepcache
+
+    steps = stepcache.of(out, enabled=cache)
+    steps.start()
+    state = _StepState(steps)
     info = video_info(video)
     prov = provenance(info)
+    fp = stepcache.video_fp(video, out, info, enabled=steps.enabled)
+    steps.update_state(job_started=t0, phase="probe", progress=5, steps={"probe": "done"})
     LOG.info("video %s %dx%d %.2ffps %.2fs", video.name, info.width, info.height, info.fps, info.duration)
 
     track = build_track(str(video), info)
@@ -166,20 +176,29 @@ def decompose(video: str | Path, out_dir: str | Path, *, use_vlm: bool = False, 
     marks = [s.t(b) for s in shots for b in s.beats]
     audio = analyze_audio(str(video), [s.start for s in shots[1:]], marks) if info.has_audio else {"has_audio": False}
     stems_job = None
+    cache_info: dict = {"dir": str(steps.root), "enabled": steps.enabled, "stems": None, "asr": None, "ocr": None}
     if info.has_audio and stems:  # strip the soundtrack: original.wav / vocals.wav / music.wav
         from .audio import refine_with_stems
-        from .stems import extract_stems
+        from .stems import extract_stems_cached
 
         def run_stems() -> dict:
-            got = extract_stems(video, out)
+            got = extract_stems_cached(video, out, fp, steps)
             if got.get("ok"):
                 refine_with_stems(audio, got["vocals"])  # only rewrites the vocal-style fields, read after the shot loop
             return got
 
         # the separation model runs in native code and leaves the shot analysis free to run alongside it
         LOG.info("separating stems (vocals / music) in the background")
+        state.set(phase="stems", stems="running")
         stems_pool = ThreadPoolExecutor(max_workers=1)
-        stems_job = stems_pool.submit(run_stems)
+
+        def run_stems_and_state() -> dict:
+            got = run_stems()
+            cache_info["stems"] = got.get("cache")
+            state.set(stems="hit" if (got.get("cache") or {}).get("state") == "hit" else "done")
+            return got
+
+        stems_job = stems_pool.submit(run_stems_and_state)
         stems_pool.shutdown(wait=False)
 
     # ---------------- shared decodes, alongside the packaging pass ---------------
@@ -215,8 +234,11 @@ def decompose(video: str | Path, out_dir: str | Path, *, use_vlm: bool = False, 
         from .packaging import analyze as analyze_packaging, anchored_sfx, visual_events
 
         LOG.info("packaging layer: subtitle timeline, 花字, stickers%s", "" if ocr else " (no OCR: stickers only)")
-        pack = analyze_packaging(video, info, [s.start for s in shots[1:]], out, ocr=ocr,
-                                 speech=bool((audio.get("voice") or {}).get("present")) if audio.get("has_audio") else False)
+        ocr_items, ocr_step, cache_info["ocr"] = _ocr_cached(video, info, out, fp, steps, state, enabled=ocr)
+        state.set(phase="packaging")
+        pack = analyze_packaging(video, info, [s.start for s in shots[1:]], out, ocr=False,
+                                 speech=bool((audio.get("voice") or {}).get("present")) if audio.get("has_audio") else False,
+                                 ocr_items=ocr_items, ocr_step=ocr_step)
         if info.has_audio:
             ev = [e for e in visual_events(pack["text_cues"], pack["stickers"], []) if e["type"] != "subtitle_in"]
             pack["sfx_anchored"] = anchored_sfx(video, ev, (audio.get("sfx") or {}).get("events", []))
@@ -236,6 +258,9 @@ def decompose(video: str | Path, out_dir: str | Path, *, use_vlm: bool = False, 
 
     from .packaging import clean_region
 
+    state.set(phase="shots")
+    state.detail["shots"] = {"done": 0, "total": len(shots)}
+    state.set()
     for s in shots:
         smp = samples_by_shot[s.index]
         crop = clean_region(pack["stickers"], s.start, s.end) if pack else None
@@ -309,6 +334,8 @@ def decompose(video: str | Path, out_dir: str | Path, *, use_vlm: bool = False, 
         shot_records.append(rec)
         dl, dp = top(probs)
         LOG.info("%s %s-%s det=%s(%.0f%%) %s", sid, fmt_time(s.start), fmt_time(s.end), dl, dp * 100, facts.get("temporal_family"))
+        state.detail["shots"] = {"done": len(shot_records), "total": len(shots)}
+        state.set()
 
     if isinstance(stills_job, list):
         for job in stills_job:
@@ -415,32 +442,52 @@ def decompose(video: str | Path, out_dir: str | Path, *, use_vlm: bool = False, 
             else:
                 LOG.warning("VLM: every call failed (%s); result is deterministic only", (vlm_info["errors"] or ["?"])[0])
 
+    state.set(shots="done")  # the whole shot loop is past; its weight now counts in full
     stem_info: dict = stems_job.result() if stems_job else {}
     heard: dict = {}
     who: dict = {}
     on_stem = bool(stem_info.get("ok"))
     voice_src = stem_info["vocals"] if on_stem else video  # music under the voice confuses speaker and speech models alike
+    # speech and speakers share one cache entry: the transcript depends on the turns (a line is cut where the
+    # speaker changes), so the two are read and written together
+    asr_key, asr_params, asr_entry = _asr_key(video, info, fp, on_stem, voice_src, speakers, steps)
+    cache_info["asr"] = {"state": "wait"}
     if speakers and info.has_audio and (audio.get("voice") or {}).get("style") != "singing":  # a song: nothing to tell apart
         from . import speakers as spk
 
         if spk.available():
             LOG.info("separating speakers (%s)", "vocal stem" if on_stem else "full mix")
-            who = dict(spk.diarize(voice_src), source="vocals_stem" if on_stem else "mix")
+            state.set(asr="running")
+            who = dict(spk.diarize(voice_src, cache_key=asr_key, cached=(asr_entry.get("data") or {}).get("who")), source="vocals_stem" if on_stem else "mix")
             if who.get("ok"):
                 spk.name_speakers(who, [ln for ln in (((whole or {}).get("narration") or {}).get("lines") or []) if isinstance(ln, dict)])
                 if on_stem and who.get("count", 0) >= 2:  # one track per speaker; with a single voice that is vocals.wav itself
                     who["tracks"] = spk.write_tracks(stem_info["vocals"], who["turns"], out)
         else:
             who = {"ok": False, "reason": "not_installed"}
+    else:  # nothing to tell apart: no turns, and the transcript is recognised without them
+        who = {"ok": False, "reason": "skipped"} if info.has_audio else {}
     if asr and info.has_audio:
         from . import speech
 
         if speech.available():  # optional extra; on the vocal stem when there is one, music makes a recognizer invent words
             LOG.info("transcribing speech (%s)", "vocal stem" if on_stem else "full mix")
-            heard = dict(speech.transcribe(voice_src, turns=who.get("turns") if who.get("count", 0) >= 2 else None),
+            heard = dict(speech.transcribe(voice_src, turns=who.get("turns") if who.get("count", 0) >= 2 else None,
+                                           cache_key=asr_key, cached=(asr_entry.get("data") or {}).get("heard")),
                          source="vocals_stem" if on_stem else "mix")
+            _write_asr(steps, asr_key, asr_params, heard, who)
+            cache_info["asr"] = {"state": "hit" if (heard.get("cache") or {}).get("state") == "hit" else "done"}
+            state.set(asr=cache_info["asr"]["state"])
         else:
+            # no .[asr]: written no entry at all, so a later run on a machine that has it does not read an empty
+            # transcript as "this video has no speech"
             heard = {"ok": False, "reason": "not_installed"}
+            cache_info["asr"] = {"state": "skipped"}
+            state.set(asr="skipped")
+    elif asr:
+        cache_info["asr"] = {"state": "skipped"}
+    else:
+        cache_info["asr"] = {"state": "off"}
         if heard.get("ok") and speech.settle(heard, audio.setdefault("voice", {}), info.duration, on_stem=on_stem) and on_stem:
             from .audio import refine_with_stems
 
@@ -464,7 +511,8 @@ def decompose(video: str | Path, out_dir: str | Path, *, use_vlm: bool = False, 
                    "aspect_ratio": info.aspect_ratio, "has_audio": info.has_audio, "rotation": info.rotation},
         "provenance": {k: v for k, v in prov.items() if k != "tags"}, "summary": {},
         "audio": round_floats(audio), "global_layers": round_floats(template), "whole_video_vlm": whole,
-        "shots": shot_records, "analysis": {"vlm": vlm_info, "ocr": ocr, "seconds": round(time.time() - t0, 1), "decode_fp": decode_fingerprint()},
+        "shots": shot_records, "analysis": {"vlm": vlm_info, "ocr": ocr, "seconds": round(time.time() - t0, 1), "decode_fp": decode_fingerprint(),
+                                            "cache": _cache_report(cache_info, fp)},
         "assets": {"storyboard": "storyboard.jpg"},
         "platform_meta": platform_meta or {},
         "stems": {k: (Path(v).name if k in ("original", "vocals", "music") else v) for k, v in stem_info.items()},
@@ -500,9 +548,139 @@ def decompose(video: str | Path, out_dir: str | Path, *, use_vlm: bool = False, 
             breakdown["layer_scenes"] = {"file": "frames/scenes.json", "count": len(sc["scenes"])}
         except Exception as exc:  # noqa: BLE001
             LOG.warning("scene frames skipped (%s: %s); rerun with `rea-video frames %s`", type(exc).__name__, exc, out)
+    state.set(phase="report")
     finalize(breakdown, out, engine=engine)
+    state.set(phase="done", progress=99, report="done")
     LOG.info("done in %.1fs -> %s", time.time() - t0, out)
     return breakdown
+
+
+def _cache_report(info: dict, fp: dict) -> dict:
+    """breakdown.analysis.cache: what each expensive step was this run (hit / miss / partial / skipped / off)."""
+    report = {"enabled": bool(info.get("enabled")), "dir": info.get("dir"), "video_fp": fp.get("id")}
+    for step in ("stems", "asr", "ocr"):
+        got = info.get(step)
+        report[step] = (got or {}).get("state") or "off"
+    return report
+
+
+class _StepState:
+    """Writes .cache/steps/state.json from the steps as they start and finish (api._job_progress reads it).
+
+    Step weights are the measured shares of a run; a step that comes from the cache adds its share at once,
+    which is what makes the progress bar move on a rerun instead of sitting at 8%."""
+
+    WEIGHTS = (("probe", 5), ("stems", 8), ("packaging", 45), ("shots", 30), ("asr", 7), ("report", 5))
+
+    def __init__(self, steps) -> None:
+        self.steps = steps
+        self.states: dict[str, str] = {"probe": "done", "stems": "wait", "packaging": "wait", "shots": "wait",
+                                       "asr": "wait", "report": "wait"}
+        self.detail: dict[str, dict] = {}
+
+    def set(self, phase: str | None = None, progress: int | None = None, **kwargs: str) -> None:
+        for k, v in kwargs.items():
+            if k in self.states:
+                self.states[k] = v
+        done = sum(w for k, w in self.WEIGHTS if self.states.get(k) in ("done", "hit", "skipped", "off"))
+        # a step still running adds the share of it that is finished: OCR pages read, shots analysed
+        for key, weight in (("packaging", 45), ("shots", 30)):
+            if self.states.get(key) in ("done", "hit", "skipped", "off"):
+                continue
+            got = self.detail.get(key) or {}
+            if got.get("total"):
+                done += int(weight * got.get("done", 0) / got["total"])
+        try:
+            self.steps.update_state(phase=phase, progress=progress if progress is not None else max(5, min(99, done)),
+                                   steps=dict(self.states), detail=self.detail)
+        except Exception as exc:  # noqa: BLE001  the state file is for the progress bar: never fail a run on it
+            LOG.debug("cache: state update failed (%s)", exc)
+
+    def ocr_pages(self, done: int, total: int) -> None:
+        self.detail["packaging"] = {"done": done, "total": total}
+        self.set()
+
+
+def _ocr_cached(video: Path, info, out: Path, fp: dict, steps, state: "_StepState", enabled: bool) -> tuple[list[dict] | None, float, dict]:
+    """The whole-video OCR reads, from the cache when it is there, and every page written as it finishes.
+
+    -> (items, step_s, cache report). items is None when OCR is off."""
+    from . import stepcache
+    from .overlay import ocr_lang
+    from .packaging import MIN_CONF, OCR_CHUNK_S, OCR_FPS, OCR_MAX, ocr_pages, ocr_pass, ocr_rate
+
+    if not enabled:
+        state.set(packaging="off")
+        return None, 0.0, {"state": "off"}
+    fps, _, _ = ocr_rate(info)
+    params = {"version": stepcache.OCR_VERSION, "ocr_lang": ocr_lang(), "ocr_fps": OCR_FPS, "min_conf": MIN_CONF,
+              "width": info.width, "height": info.height, "rotation": info.rotation, "max_calls": OCR_MAX,
+              "chunk_s": OCR_CHUNK_S}
+    key = stepcache.step_key("ocr", fp, params)
+    entry, why = steps.read_step("ocr", key)
+    stale = steps.stale_params("ocr")
+    pages = ocr_pages(info, fps)
+    total = len(pages)
+    known_pages = steps.pages(key)
+    if entry.get("key") == key and isinstance(entry.get("data"), dict) and isinstance(entry["data"].get("items"), list):
+        LOG.info("cache hit: ocr (%d items, made %s)", len(entry["data"]["items"]), entry.get("made"))
+        state.set(packaging="hit")
+        state.ocr_pages(total, total)
+        return entry["data"]["items"], float(entry["data"].get("step_s") or 0.0), {"state": "hit", "key": key, "made": entry.get("made")}
+    left = {p: known_pages[p]["items"] for p in known_pages if known_pages[p].get("items") is not None}
+    if left:
+        LOG.info("cache partial: ocr (%d/%d pages, resuming)", len(left), total)
+        state.set(packaging="partial")
+        state.ocr_pages(len(left), total)
+    else:
+        LOG.info("cache miss: ocr (%s)", ("key changed: " + stepcache.diff(stale, params)) if stale else why)
+    state.set(packaging="running")
+    done = [len(left)]
+
+    def on_page(page: int, first: int, last: int, items: list[dict], step: float) -> None:
+        steps.write_page(page, key, items, step, first / fps, last / fps)
+        done[0] += 1
+        state.ocr_pages(done[0], total)
+
+    t = time.time()
+    items, step = ocr_pass(video, info, pages=pages, on_page=on_page, known=left)
+    cost = time.time() - t
+    steps.write_step("ocr", key, params, {"version": stepcache.OCR_VERSION, "items": items, "step_s": round(step, 4)}, cost_s=cost)
+    state.set(packaging="done")
+    state.ocr_pages(total, total)
+    return items, step, {"state": "partial" if left else "miss", "key": key, "pages": total, "seconds": round(cost, 1)}
+
+
+def _asr_key(video: Path, info, fp: dict, on_stem: bool, voice_src, speakers: bool, steps) -> tuple[str | None, dict, dict]:
+    """Key / parameters / cached entry of the speech + speaker step. No .[asr] installed: no key, nothing cached."""
+    from . import speech, stepcache
+
+    if not speech.available():
+        return None, {}, {}
+    params = {"version": stepcache.ASR_VERSION, "asr_lang": speech.asr_lang(), "voice_src": "stem" if on_stem else "mix",
+              "model": speech.MODEL_DIR if speech.asr_lang() != "bn" else speech.BN_MODEL_DIR,
+              "diarize": bool(speakers)}
+    key = stepcache.step_key("asr", fp, params)
+    entry, why = steps.read_step("asr", key)
+    if entry.get("key") == key:
+        LOG.info("cache hit: asr (made %s)", entry.get("made"))
+    elif why == "key changed":
+        LOG.info("cache miss: asr (key changed: %s)", stepcache.diff(steps.stale_params("asr"), params))
+    elif key:
+        LOG.info("cache miss: asr (%s)", why)
+    return key, params, entry
+
+
+def _write_asr(steps, key: str | None, params: dict, heard: dict, who: dict) -> None:
+    """Only a run that actually recognised speech writes the entry: a failed or empty pass must not be read as
+    'this video has no speech' next time."""
+    if not key or not heard.get("ok"):
+        return
+    from . import stepcache
+
+    steps.write_step("asr", key, params, {"version": stepcache.ASR_VERSION,
+                                          "heard": {k: v for k, v in heard.items() if k != "cache"},
+                                          "who": {k: v for k, v in (who or {}).items() if k in ("ok", "count", "speakers", "turns", "overlaps", "engine")}})
 
 
 def _moments(b: dict, out: Path, track, stem_info: dict, client) -> None:
