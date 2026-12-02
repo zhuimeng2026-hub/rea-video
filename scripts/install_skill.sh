@@ -70,19 +70,22 @@ case "$ROOT" in
 esac
 
 # ---- 安装 CLI：pip -> (系统 Python 不让装时) pipx -> 独立 venv ----
+# 默认带 asr（sherpa-onnx 跑 SenseVoice）：缺了它 speech.available() 恒为 False，decompose 会静默跳过
+# 语音识别——不给台词、也不报错，装的人不会发现自己少了什么。代价是 wheel 约 20 MB，外加首次识别时
+# 下 160 MB 模型（GitHub Releases 很慢时设 REA_VIDEO_MIRROR，或用镜像手工放好，见 skills/references/setup.md）。
 log="$(mktemp)"
 trap 'rm -f "$log"' EXIT
-if "$PY" -m pip install $EDITABLE "$ROOT[ocr]" 2>&1 | tee "$log"; [ "${PIPESTATUS[0]}" -eq 0 ]; then
+if "$PY" -m pip install $EDITABLE "$ROOT[ocr,asr]" 2>&1 | tee "$log"; [ "${PIPESTATUS[0]}" -eq 0 ]; then
   dedupe_cv "$PY" -m pip
 elif grep -qi "externally-managed" "$log"; then
   echo "系统 Python 不允许直接 pip 安装（PEP 668），改用隔离环境。" >&2
   if command -v pipx >/dev/null 2>&1; then
-    pipx install --force --python "$PY" $EDITABLE "$ROOT[ocr]" || install_failed
+    pipx install --force --python "$PY" $EDITABLE "$ROOT[ocr,asr]" || install_failed
     dedupe_cv pipx runpip rea-video
   else
     mkdir -p "$(dirname "$VENV")"
     "$PY" -m venv "$VENV" || install_failed
-    "$VENV/bin/python" -m pip install $EDITABLE "$ROOT[ocr]" || install_failed
+    "$VENV/bin/python" -m pip install $EDITABLE "$ROOT[ocr,asr]" || install_failed
     dedupe_cv "$VENV/bin/python" -m pip
     mkdir -p "$HOME/.local/bin"
     ln -sfn "$VENV/bin/rea-video" "$HOME/.local/bin/rea-video"
