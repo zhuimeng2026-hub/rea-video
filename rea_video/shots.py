@@ -14,6 +14,8 @@ from .media import VideoInfo, frame_times, iter_frames
 from .transitions import block_diff as _block_diff, crop_box, find_gradual, motion_explains as _motion_explains, resolve, same_structure
 
 THUMB_W = 96
+# a frame this flat is a card / a solid background, not a picture: its changed-pixel count is taken on colour
+FLAT_STD = 8.0
 # jump cuts (same camera, subject jumps): share of the frame that changes, how far above the frames on both
 # sides, frames on each side that must stay quiet, and how little the picture may drift back (see _returns)
 JUMP_MIN_CHANGED, JUMP_RATIO, JUMP_QUIET, JUMP_MIN_RETURN = 0.17, 2.5, 2, 0.7
@@ -36,6 +38,7 @@ class FrameTrack:
     thumbs: list[np.ndarray] = field(repr=False, default_factory=list)  # small gray thumbs, uint8 (for dissolve check)
     hists: list[np.ndarray] = field(repr=False, default_factory=list)
     times: np.ndarray | None = field(repr=False, default=None)  # per-frame pts (s) for variable frame rate; None = i / fps
+    duration: float = 0.0      # container length (s); 0 = unknown
 
     @property
     def n(self) -> int:
@@ -53,6 +56,7 @@ class Shot:
     beats: list[int] = field(default_factory=list)  # frame indices of MG/slide beat changes inside the shot
     flash_s: float = 0.0  # "flash" transitions: how long the white / grey flash takes to decay
     times: np.ndarray | None = field(repr=False, default=None)  # FrameTrack.times
+    media_end: float | None = None  # end of the file (s), set on the last shot: nothing runs past it
     # how this shot is entered: {"type", "start_frame", "end_frame", "direction"?, "via"?, "mode"?} (transitions.py)
     transition: dict = field(default_factory=dict)
 
@@ -72,7 +76,8 @@ class Shot:
 
     @property
     def end(self) -> float:
-        return self.t(self.end_frame)
+        t = self.t(self.end_frame)
+        return min(t, self.media_end) if self.media_end else t
 
     @property
     def duration(self) -> float:
@@ -107,7 +112,7 @@ def _hist(bgr: np.ndarray) -> np.ndarray:
 
 def build_track(path: str, info: VideoInfo) -> FrameTrack:
     hist_d, pix_d, chg, luma, thumbs, hists = [], [], [], [], [], []
-    prev_h = prev_g = None
+    prev_h = prev_g = prev_c = None
     for bgr in iter_frames(path, info, THUMB_W):
         g = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
         h = _hist(bgr)
@@ -120,14 +125,23 @@ def build_track(path: str, info: VideoInfo) -> FrameTrack:
             hist_d.append(float(cv2.compareHist(prev_h, h, cv2.HISTCMP_BHATTACHARYYA)))
             pix_d.append(float(d.mean() / 255.0))
             thr = max(6.0, 0.35 * float(min(g.std(), prev_g.std())))
-            chg.append(float((d > thr).mean()))
+            # changed pixels are counted on brightness, except when one side is a flat card: two cards of the same
+            # luminance but a different hue (a red and a dark-green one, say) differ by one grey level, so no luma
+            # threshold sees the cut, while a colourful texture that drifts or gets a box stuck over it would split
+            # into shots if colour counting were used everywhere
+            if g.std() < FLAT_STD or prev_g.std() < FLAT_STD:
+                dc = np.abs(bgr.astype(np.float32) - prev_c).max(axis=2)
+                chg.append(float((dc > thr).mean()))
+            else:
+                chg.append(float((d > thr).mean()))
         luma.append(float(g.mean()))
         thumbs.append(g.astype(np.uint8))  # lossless (gray of uint8 frames); 4x less memory on long videos
         hists.append(h)
-        prev_h, prev_g = h, g
+        prev_h, prev_g, prev_c = h, g, bgr.astype(np.float32)
     fps = info.fps if info.fps > 0 else 30.0
     return FrameTrack(fps=fps, hist_dist=np.array(hist_d), pix_diff=np.array(pix_d), changed=np.array(chg), luma=np.array(luma),
-                      thumbs=thumbs, hists=hists, times=frame_times(path, len(luma), fps))
+                      thumbs=thumbs, hists=hists, times=frame_times(path, len(luma), fps),
+                      duration=float(info.duration or 0.0))
 
 
 def _local_median(x: np.ndarray, radius: int) -> np.ndarray:
@@ -138,6 +152,15 @@ def _local_median(x: np.ndarray, radius: int) -> np.ndarray:
         window = np.concatenate([x[lo:i], x[i + 1:hi]]) if hi - lo > 1 else x[lo:hi]
         out[i] = np.median(window) if len(window) else 0.0
     return out
+
+
+def _tail_inside(shots: list[Shot], track: FrameTrack) -> list[Shot]:
+    """The last shot never ends past the file. Its end is extrapolated one median frame interval past the last
+    frame's pts, so footage whose tail timestamps carry a gap lands beyond the container length: 902 frames at
+    30 fps in a 30.067 s file, last pts 30.133, last shot end 30.167 — the report then reads 27.4-30.2 s."""
+    if shots and track.duration > 0.0 and shots[-1].end > track.duration:
+        shots[-1].media_end = track.duration
+    return shots
 
 
 def detect_shots(track: FrameTrack, min_shot_s: float = 0.35, cut_threshold: float = 0.30,
@@ -281,7 +304,7 @@ def detect_shots(track: FrameTrack, min_shot_s: float = 0.35, cut_threshold: flo
             shot.flash_s = _flash(track.luma, shot.start_frame, shot.end_frame, fps)
             if shot.flash_s:
                 shot.transition_in = "flash"
-    return shots
+    return _tail_inside(shots, track)
 
 
 def _clean_cut(boundaries: dict[int, tuple[str, float]], b: int) -> bool:
@@ -306,7 +329,9 @@ def _back_to_before(thumbs: list[np.ndarray], i: int) -> bool:
     if i < 3:
         return False
     cur = thumbs[i].astype(np.float32)
-    first = float(np.abs(cur - thumbs[i - 1].astype(np.float32)).mean()) + 1e-6
+    first = float(np.abs(cur - thumbs[i - 1].astype(np.float32)).mean())
+    if first < 0.5:  # no brightness change into frame i (a cut between two cards of equal luminance): nothing to return from
+        return False
     return min(float(np.abs(cur - thumbs[j].astype(np.float32)).mean()) for j in (i - 3, i - 2)) < 0.3 * first
 
 
@@ -561,4 +586,4 @@ def shots_from_cuts(track: FrameTrack, detected: list[Shot], cuts: list[dict], m
         sh.beats = [b for b in beats if sh.start_frame < b < sh.end_frame]
         if sh.index > 1 and sh.start_frame in by_frame:
             sh.flash_s = by_frame[sh.start_frame].flash_s
-    return shots
+    return _tail_inside(shots, track)
