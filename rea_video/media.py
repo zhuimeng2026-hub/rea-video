@@ -171,8 +171,8 @@ def frame_times(path: str | Path, n: int, fps: float) -> np.ndarray | None:
         return None
     try:
         out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time",
-                              "-of", "csv=p=0", str(path)], capture_output=True, text=True, timeout=120,
-                              encoding="utf-8", errors="replace").stdout
+                              "-of", "csv=p=0", str(path)], capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=120).stdout
         pts = sorted(float(x.strip().rstrip(",")) for x in out.split() if x.strip().rstrip(",") not in ("", "N/A"))
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
