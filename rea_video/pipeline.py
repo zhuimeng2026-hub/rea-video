@@ -388,20 +388,27 @@ def decompose(video: str | Path, out_dir: str | Path, *, use_vlm: bool = False, 
                     if client.media in ("both", "video"):  # a clip that fails to encode costs this unit its video, not the run
                         clip = cut_clip(video, first["start"], min(span, 12.0), out / "clips" / f"{first['id']}.mp4", width=480, audio=spoken)
                         media.insert(0, (clip, "video/mp4"))
-                    raw = client.ask_json(prompt, media)
+                    raw = client.ask_json(prompt, media,
+                                          # the per-shot answer carries a label distribution, evidence, aspects,
+                                          # a performance block and four replication prompts: a thinking model
+                                          # spends part of its budget on reasoning, and a fixed 4096 cut the
+                                          # answer off mid-JSON. The shot is paid for either way.
+                                          max_tokens=int(min(16000, max(6000, 2000 + 200 * len(unit)))))
                 except Exception as exc:  # keep going; deterministic result stands
                     raw = None
                     if spoken and client.media in ("both", "video"):  # an endpoint that refuses a clip with sound still gets the picture
                         try:
                             clip = cut_clip(video, first["start"], min(span, 12.0), out / "clips" / f"{first['id']}_mute.mp4", width=480)
                             raw = client.ask_json(prompt.replace(SOUND_NOTE, SILENT_NOTE.replace("这一段没检测到人声，", "")),
-                                                  [(clip, "video/mp4")] + [m for m in media if m[1] != "video/mp4"])
+                                                  [(clip, "video/mp4")] + [m for m in media if m[1] != "video/mp4"],
+                                                  max_tokens=int(min(16000, max(6000, 2000 + 200 * len(unit)))))
                             fallback = "mute_clip"
                         except Exception as exc2:  # noqa: BLE001
                             exc = exc2
                     if raw is None and client.media == "both":
                         try:
-                            raw = client.ask_json(prompt, [m for m in media if m[1] != "video/mp4"])
+                            raw = client.ask_json(prompt, [m for m in media if m[1] != "video/mp4"],
+                                                  max_tokens=int(min(16000, max(6000, 2000 + 200 * len(unit)))))
                             fallback = "frames_only"
                         except Exception as exc2:  # pragma: no cover
                             exc = exc2
@@ -424,9 +431,18 @@ def decompose(video: str | Path, out_dir: str | Path, *, use_vlm: bool = False, 
                     fut.result()
             if whole_vlm:
                 try:
-                    low = cut_clip(video, 0, info.duration, out / "clips" / "whole_480p.mp4", width=480, audio=True, crf=30)
                     cuts = ", ".join(f"{r['start']:.2f}" for r in shot_records)
-                    whole = normalize_whole(client.ask_json(WHOLE_PROMPT.format(shots=cuts) + prompt_lang_note(), [(low, "video/mp4")],
+                    # The whole pass asks what can be heard as well as seen, so it normally
+                    # sends a clip. An endpoint that only reads pictures (``media=frames``)
+                    # refuses a clip, so it gets the keyframes instead — the same fallback
+                    # the per-shot pass already uses.
+                    if client.media in ("both", "video"):
+                        low = cut_clip(video, 0, info.duration, out / "clips" / "whole_480p.mp4", width=480, audio=True, crf=30)
+                        whole_media: list[tuple[Path, str]] = [(low, "video/mp4")]
+                    else:
+                        whole_media = [(out / rec["assets"]["first_frame"], "image/jpeg") for rec in shot_records
+                                       if (out / rec["assets"]["first_frame"]).is_file()]
+                    whole = normalize_whole(client.ask_json(WHOLE_PROMPT.format(shots=cuts) + prompt_lang_note(), whole_media,
                                                              # a long video has more lines, effects and segments to list: a fixed budget cut
                                                              # the answer off mid-JSON and the whole pass was paid for and lost
                                                              max_tokens=int(min(16000, max(6000, 2000 + 100 * info.duration)))))

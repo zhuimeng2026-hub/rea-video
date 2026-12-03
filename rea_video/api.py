@@ -49,6 +49,9 @@ EXIT_INVALID = 2       # 参数或用法错了
 EXIT_NOT_FOUND = 3     # 找不到目标
 EXIT_UNSUPPORTED = 4   # 环境不支持
 
+# env 文件只读一次：MCP 服务是常驻进程，每个操作都重读会拖慢每次调用。
+_env_loaded = False
+
 _EXIT_BY_CODE = {
     E_INVALID_ARG: EXIT_INVALID,
     E_NOT_FOUND: EXIT_NOT_FOUND,
@@ -563,6 +566,36 @@ _PROGRESS_LADDER: tuple[tuple[str, int], ...] = (
 )
 
 
+def _downloading(now: float) -> tuple[str, int] | None:
+    """(model name, percent) of a model download that is running right now, or None.
+
+    The separation / classifier checkpoints are 67–149 MB and come off GitHub; a first run can spend
+    minutes on them. Without this the bar sits on 68% (stems done) and the job looks dead, which is
+    exactly how a slow download gets reported as "卡住". Files older than 30 s count as abandoned.
+    """
+    root = Path(os.getenv("REA_VIDEO_MODELS") or str(Path.home() / ".cache/rea-video/models")).expanduser() / ".progress"
+    try:
+        entries = list(root.glob("*.json"))
+    except OSError:
+        return None
+    best: tuple[str, int] | None = None
+    for path in entries:
+        try:
+            got = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(got, dict) or now - float(got.get("updated") or 0) > 30:
+            continue
+        total = got.get("total")
+        done = got.get("got")
+        if not isinstance(done, (int, float)) or not isinstance(total, (int, float)) or total <= 0:
+            continue
+        pct = max(0, min(100, int(100 * done / total)))
+        if best is None or pct > best[1]:
+            best = (str(got.get("name") or "model"), pct)
+    return best
+
+
 def _job_progress(job: dict[str, Any], out: Path) -> int:
     """这个任务已经走到百分之几。
 
@@ -606,6 +639,11 @@ def _job_progress(job: dict[str, Any], out: Path) -> int:
             progress = max(progress, 40 + min(45, int(45 * done / total)))
     except OSError:
         pass
+    # 首次运行要拉 67~149 MB 的分离 / 分类模型：下载本身在干活，进度就不该停在 68%
+    if job.get("status") == "running" and progress < 85:
+        dl = _downloading(time.time())
+        if dl is not None:
+            progress = max(progress, 68 + min(8, int(8 * dl[1] / 100)))
     return progress
 
 
@@ -1352,8 +1390,38 @@ def list_operations() -> list[dict[str, Any]]:
     return [op.describe() for op in OPERATIONS.values()]
 
 
+def load_env_once() -> None:
+    """把 VLM 等配置从 env 文件读进进程环境（只做一次）。
+
+    CLI 在 `cli.py` 的 `_env()` 里做这件事，所以 `rea-video api <op>` 看得见配置。
+    MCP 服务不走 CLI：它直接调 `api.call()`，于是以前只能看到进程启动时自带的
+    环境变量，`capabilities` 永远报「没配 VLM」，`start_breakdown` 带 `vlm=true`
+    直接被拒——用户明明在 `.env` 里配好了。
+
+    这里补上同一套规则：仓库根的 `.env`，加上 `prefs` 里的 `env_file`（优先）。
+    已有环境变量优先（`load_env_files` 的语义），所以显式传入的变量不会被覆盖。
+    """
+    global _env_loaded
+    if _env_loaded:
+        return
+    _env_loaded = True
+    try:
+        from .memory import pref
+        from .util import load_env_files
+    except Exception:  # noqa: BLE001 - 读不到偏好就不读文件，不能让契约层起不来
+        return
+    files: list[Path] = [project_root() / ".env"]
+    env_file = pref("env_file")
+    if env_file:
+        path = Path(str(env_file)).expanduser()
+        if path.is_file():
+            files.insert(0, path)
+    load_env_files(files)
+
+
 def call(op_name: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
     """调一个操作，返回统一信封。名字不存在也是一封带错误码的信封。"""
+    load_env_once()
     op = OPERATIONS.get(op_name)
     if op is None:
         return error_envelope(op_name, ApiError(
