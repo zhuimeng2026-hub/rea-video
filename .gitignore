@@ -8,6 +8,8 @@ dist/
 .ruff_cache/
 .pytest_cache/
 .venv/
+.mcp_jobs/
+.workbuddy/
 *.pyc
 *.log
 eval/*

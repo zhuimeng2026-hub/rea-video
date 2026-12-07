@@ -103,7 +103,8 @@ def cmd_decompose(args) -> int:
     b = decompose(args.video, out, use_vlm=use_vlm, whole_vlm=not args.no_whole, ocr=not args.no_ocr,
                   workers=args.workers, engine=args.engine or pref("engine"), platform_meta=meta, stems=stems,
                   packaging=not args.no_packaging, lang=lang, asr=not args.no_asr, max_shots_vlm=max(1, args.max_vlm_shots),
-                  speakers=not args.no_speakers, survey=not args.no_survey, moments=not args.no_moments)
+                  speakers=not args.no_speakers, survey=not args.no_survey, moments=not args.no_moments,
+                  cache=not args.no_cache)
     res = {"out": str(out), "verdict": b["summary"]["verdict"], "shots": b["summary"]["shots"],
            "confidence": b["summary"]["confidence"], "vlm": b["summary"]["vlm"], "report": str(out / "report.html")}
     unseen = [s["id"] for s in b["shots"] if (s.get("base") or {}).get("uncertain") and not (s.get("vlm") or s.get("review"))]
@@ -249,6 +250,30 @@ def cmd_apply_review(args) -> int:
     if not log["applied"] and not log.get("packaging") and not log["problems"]:
         print(U("答案文件里没有可并入的镜头（先按 review_tasks.json 填 review_answers.json）", "no shots to merge in the answers file (fill review_answers.json following review_tasks.json first)"))
     return 0 if log["applied"] or log.get("packaging") else 1
+
+
+def cmd_cache(args) -> int:
+    """`rea-video cache info|clear <out>`: what a breakdown's .cache holds, or delete it."""
+    from . import stepcache
+
+    out = Path(args.out_dir)
+    if not out.is_dir():
+        raise SystemExit(U(f"rea-video: 目录不存在：{out}", f"rea-video: no such directory: {out}"))
+    if args.action == "clear":
+        cache = stepcache.of(out)
+        freed = cache.clear()
+        print(U(f"已删除 {cache.root}，释放 {_human(freed)}", f"removed {cache.root}, freed {_human(freed)}"))
+        return 0
+    print(json.dumps(stepcache.cache_info(out), ensure_ascii=False, indent=2))
+    return 0
+
+
+def _human(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n} B"
 
 
 def cmd_stems(args) -> int:
@@ -944,6 +969,41 @@ def cmd_memory(args) -> int:
     return 0
 
 
+def cmd_api(args) -> int:
+    """Call one operation of the public API (the same contract the MCP server exposes).
+
+    `rea-video api <op> --arg value` -> one JSON object on stdout, the same envelope the MCP
+    tools return. Parameters come in as `--key value` or `--key=value`; booleans are `--flag`
+    (true) or `--flag=false`.
+    """
+    from . import api
+
+    params: dict = {}
+    pending: list[str] = list(args.params or [])
+    while pending:
+        item = pending.pop(0)
+        if "=" in item:
+            key, value = item.split("=", 1)
+        elif item.startswith("--") and pending:
+            key, value = item, pending.pop(0)
+        else:
+            key, value = item, None
+        key = key.strip().lstrip("-").replace("-", "_")
+        if value is None:
+            params[key] = True  # a bare --flag means true
+        elif value.lower() in ("true", "false"):
+            params[key] = value.lower() == "true"
+        else:
+            params[key] = value
+    if args.op == "list":
+        print(json.dumps({"ok": True, "op": "list", "data": {"operations": api.list_operations()}},
+                         ensure_ascii=False, indent=2))
+        return 0
+    result = api.call(args.op, params)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return api.exit_code_for(result)
+
+
 def _cli_lang(argv: list[str] | None) -> str | None:
     """CLI language: an explicit --lang, then $REA_VIDEO_LANG, then prefs lang."""
     from .memory import pref
@@ -990,7 +1050,13 @@ def main(argv: list[str] | None = None) -> int:
     d.add_argument("--no-survey", action="store_true", help="开 VLM 时也不做总览 + 局部细看（只用切镜检测器的切点）")
     d.add_argument("--no-stems", action="store_true", help="不做人声/配乐分离（默认会输出 stems/original.wav、vocals.wav、music.wav）")
     d.add_argument("--no-moments", action="store_true", help="不找特殊时刻（魔术揭秘、反转、高潮、穿帮）；开 VLM 时默认会找，约多 3–5 次调用")
+    d.add_argument("--no-cache", action="store_true", help="不复用上次的中间结果（人声分离 / 语音识别 / 整片 OCR）：全量重算，也不写 .cache")
     d.set_defaults(func=cmd_decompose)
+
+    ca = sub.add_parser("cache", help="看 / 删拆解目录里的中间结果缓存（.cache/）：重跑同一条视频时靠它跳过最贵的三步")
+    ca.add_argument("action", choices=("info", "clear"), help="info 看各步缓存状态和占用；clear 删掉 .cache/ 并打印释放的字节")
+    ca.add_argument("out_dir", help="decompose 的输出目录")
+    ca.set_defaults(func=cmd_cache)
 
     st = sub.add_parser("stems", help="只把声音剥离成 原声 / 人声 / 配乐 三条轨")
     st.add_argument("video")
@@ -1190,6 +1256,12 @@ def main(argv: list[str] | None = None) -> int:
     me = sub.add_parser("memory", help="看记住了什么：偏好、常见纠正类型；可导出为评测样本")
     me.add_argument("--export-labels", metavar="YAML")
     me.set_defaults(func=cmd_memory)
+
+    ap_ = sub.add_parser("api", help="按对外接口契约调一个操作（给其他智能体用；返回统一 JSON）")
+    ap_.add_argument("op", help="操作名；`rea-video api list` 列出全部操作")
+    ap_.add_argument("params", nargs=argparse.REMAINDER,
+                     help="参数，--key value 或 --key=value 形式")
+    ap_.set_defaults(func=cmd_api)
 
     for sp in sub.choices.values():  # also accept `rea-video decompose x.mp4 --env-file ...` and `<cmd> --lang en`
         sp.add_argument("--env-file", default=argparse.SUPPRESS, help=argparse.SUPPRESS)

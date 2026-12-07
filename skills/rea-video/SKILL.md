@@ -20,6 +20,12 @@ description: 逆向拆解一条视频是怎么做出来的——逐镜头判断�
 
 先跑 `rea-video --help`。没装就按 `references/setup.md` 安装（需要 ffmpeg、Python ≥ 3.10）。
 
+> **能直接调工具的智能体**（支持 MCP 的）可以不逐条跑命令：注册 `scripts/rea_video_mcp.py` 之后，
+> 工具名就是操作名（`probe_video` / `start_breakdown` / `get_job` / `get_breakdown` / `list_pack` / `get_pack` /
+> `review_tasks` / `apply_review` / `find_moments` / `correct_shot` / `plan_remake` / `list_models` / `get_prefs` /
+> `set_pref` / `capabilities`），返回统一是 `{"ok": true, "op": ..., "data": ...}`。
+> 契约和用法见 `docs/api.md`。下面的流程用命令写，是为了不装 MCP 也能走；两种入口做的事是一样的。
+
 VLM（能看图的多模态模型）建议配，不强制，配置方法也在 `references/setup.md`。没配也照常跑，不要因此中止：
 - 你自己能看图：你就是这次的"VLM"，按下面的「看图复核并入」做。
 - 你看不了图：遵守 `references/review.md` 的「看不了图时的规则」，回复开头就跟用户说清楚这次判断不了是实拍还是 AI，并告诉用户怎么配 VLM。

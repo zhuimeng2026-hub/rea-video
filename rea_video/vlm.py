@@ -657,6 +657,32 @@ def prompt_lang_note() -> str:
     return ""
 
 
+def _video_reader(cache_dir: Path | None):
+    """The reader REA_VLM_VIDEO_READER names, or None when unset."""
+    from . import gemini
+
+    name = os.getenv("REA_VLM_VIDEO_READER", "").strip().lower()
+    if not name:
+        return None
+    if name == "agy":
+        from .agy import AgyClient
+
+        return AgyClient(cache_dir)
+    if name == "gemini":
+        if not gemini.configured():
+            raise ValueError("REA_VLM_VIDEO_READER=gemini needs GEMINI_API_KEY (or GOOGLE_API_KEY)")
+        return gemini.GeminiClient()
+    raise ValueError(f"REA_VLM_VIDEO_READER must be agy or gemini, got {name!r}")
+
+
+def make_video_reader(cache_dir: Path | None = None):
+    """A reader that really watches a clip (REA_VLM_VIDEO_READER=agy|gemini), or None.
+
+    A gateway can take a clip without error and still hand its model a still; this one is asked what only
+    moving pictures show (the camera's path, see camera.py)."""
+    return _video_reader(cache_dir)
+
+
 def make_client(cache_dir: Path | None = None):
     """The configured image / video reader: the REA_VLM_* endpoint when set, else Gemini's own API, else None."""
     from . import gemini

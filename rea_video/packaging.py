@@ -24,10 +24,13 @@ from __future__ import annotations
 from .readings import shot_overlay_text
 from .i18n import LangDict, T, join
 
+import itertools
+import math
 import re
 import subprocess
 from difflib import SequenceMatcher
 from pathlib import Path
+from typing import Callable
 
 import cv2
 import numpy as np
@@ -326,32 +329,85 @@ def _band(cy: float) -> str:
     return "top" if cy < 0.22 else ("bottom" if cy > 0.70 else "middle")
 
 
-def ocr_pass(path: str | Path, info: VideoInfo, max_calls: int = OCR_MAX) -> tuple[list[dict], float]:
-    """OCR the whole video at a fixed rate. Returns (items, step_seconds). Frames that did not change since the
-    last OCR'd frame reuse its result."""
-    ocr = get_ocr()
-    if ocr is None or info.duration <= 0:
-        return [], 0.0
+def ocr_rate(info: VideoInfo, max_calls: int = OCR_MAX) -> tuple[float, bool, int]:
+    """-> (frames per second read, portrait, frame width) for this video: OCR_FPS, or fewer reads on a long
+    video so the pass stays under max_calls."""
     fps = min(OCR_FPS, max(0.5, max_calls / info.duration))
     portrait = (info.height > info.width) != (info.rotation in (90, 270))
-    width = 720 if portrait else 1280
-    items: list[dict] = []
-    prev_small, prev = None, []
-    for i, f in enumerate(iter_frames(path, info, width, fps=fps)):
-        t = round(i / fps, 3)
+    return fps, portrait, (720 if portrait else 1280)
+
+
+OCR_CHUNK_S = 30.0  # one cached page of the whole-video OCR pass covers this much video
+
+
+def ocr_pages(info: VideoInfo, fps: float, chunk_s: float | None = OCR_CHUNK_S) -> list[tuple[int, int, int]]:
+    """-> [(page, first frame index, last frame index)] for the whole-video OCR pass: reads happen at
+    i / fps, and one page is every read whose time falls in [page * chunk_s, (page + 1) * chunk_s).
+    chunk_s=None gives a single page covering the video.
+
+    Pages do not change the result: the frames that did not change are found the same way inside a page as
+    across the whole video, except that a page's first frame is always read for real (the frame before it,
+    from the previous page, is not decoded here). That costs one extra read per page and keeps a page's
+    result independent of whether the pages before it were read at all."""
+    n = int(math.ceil(info.duration * fps - 1e-6))  # one read per i / fps below the duration
+    if n <= 0:
+        return []
+    if not chunk_s:
+        return [(0, 0, n - 1)]
+    pages: list[tuple[int, int, int]] = []
+    start = 0
+    while start < n:
+        page = int((start / fps) // chunk_s)
+        last = start  # the last read of this page
+        while last + 1 < n and int(((last + 1) / fps) // chunk_s) == page:
+            last += 1
+        pages.append((page, start, last))
+        start = last + 1
+    return pages
+
+
+CHANGE_EPS = 2.0  # a frame with no 8x8 block changing more than this reuses the last read's result (mean grey levels)
+
+
+def small_gray(f) -> "np.ndarray":
+    """The 192-wide grey thumbnail the change test compares: on the full frame, not on a crop of it."""
+    H, W = f.shape[:2]
+    return cv2.resize(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY), (192, max(16, int(192 * H / W) // 8 * 8)), interpolation=cv2.INTER_AREA)
+
+
+def block_changed(a, b) -> bool:
+    """Whether any 8x8 block of the two thumbnails changed (a new subtitle line is a small local change)."""
+    if a is None or b is None or a.shape != b.shape:
+        return True
+    grid = cv2.absdiff(a, b).reshape(a.shape[0] // 8, 8, a.shape[1] // 8, 8).mean(axis=(1, 3)).max()
+    return float(grid) >= CHANGE_EPS
+
+
+def _ocr_scan(frames, times: list[float], ocr, fresh: bool = False, prev_small=None,
+              prev: list[dict] | None = None, read: bool = True) -> tuple[list[list[dict]], "np.ndarray | None", list[dict]]:
+    """Read `frames` at their times. A frame whose 8x8 blocks did not change since the previous read reuses the
+    previous result; fresh=True reads the first frame for real regardless (the run has no frame before it).
+    prev_small / prev: the last thumbnail and result of the reads before this batch, so a paginated pass decides
+    every frame exactly as one long pass does. read=False walks the frames without OCR (their results replay the
+    previous read, and are not used: the caller has them already).
+    -> (one item list per frame, last thumbnail, last result)."""
+    per_frame: list[list[dict]] = []
+    prev = prev or []
+    for k, f in enumerate(frames):
+        t = times[k]
         H, W = f.shape[:2]
-        small = cv2.resize(cv2.cvtColor(f, cv2.COLOR_BGR2GRAY), (192, max(16, int(192 * H / W) // 8 * 8)), interpolation=cv2.INTER_AREA)
-        # reuse the last result only if no 8x8 block changed (a new subtitle line is a small local change)
-        if prev_small is not None and small.shape == prev_small.shape and float(
-                cv2.absdiff(small, prev_small).reshape(small.shape[0] // 8, 8, small.shape[1] // 8, 8).mean(axis=(1, 3)).max()) < 2.0:
-            items += [dict(it, t=t) for it in prev]
+        small = small_gray(f)
+        if not (fresh and k == 0) and not block_changed(prev_small, small):
+            cur = [dict(it, t=t) for it in prev]
+            per_frame.append(cur)
             continue
         prev_small = small
-        try:
-            res, _ = ocr(f)
-        except Exception as exc:  # pragma: no cover
-            LOG.debug("ocr failed at %.2f: %s", t, exc)
-            res = None
+        res = None
+        if read:
+            try:
+                res, _ = ocr(f)
+            except Exception as exc:  # pragma: no cover
+                LOG.debug("ocr failed at %.2f: %s", t, exc)
         cur = []
         for box, text, conf in res or []:
             if float(conf) < MIN_CONF or not re.search(r"[\w一-鿿]", text):
@@ -365,8 +421,53 @@ def ocr_pass(path: str | Path, info: VideoInfo, max_calls: int = OCR_MAX) -> tup
                         "bbox": [round(x0 / W, 4), round(y0 / H, 4), round((x1 - x0) / W, 4), round((y1 - y0) / H, 4)],
                         "angle": round(ang, 1), "style": text_style(f, bx)})
         prev = cur
-        items += cur
-    return items, 1.0 / fps
+        per_frame.append(cur)
+    return per_frame, prev_small, prev
+
+
+def ocr_pass(path: str | Path, info: VideoInfo, max_calls: int = OCR_MAX, pages: list[tuple[int, int, int]] | None = None,
+             on_page: Callable[[int, int, int, list[dict], float], None] | None = None,
+             known: dict[int, list[dict]] | None = None, prev_small=None,
+             prev: list[dict] | None = None) -> tuple[list[dict], float]:
+    """OCR the whole video at a fixed rate. Returns (items, step_seconds). Frames that did not change since the
+    last OCR'd frame reuse its result.
+
+    pages: which reads to do and in how many pieces (ocr_pages), default one piece covering the video.
+    on_page(page, first, last, items, step_s) gets every finished piece: the step cache writes one file per
+    page there, so a cancelled run keeps the pages it finished.
+    known: page -> the items that page already has from an earlier run. Its frames are not decoded at all: each
+    page starts with a frame read for real, so a page is the same whether the pages before it were read now or
+    came from the cache. That is what makes a resumed pass give the same result as a full one.
+    prev_small / prev: state of the reads before these pages, kept for a caller that wants them."""
+    ocr = get_ocr()
+    if ocr is None or info.duration <= 0:
+        return [], 0.0
+    fps, _, width = ocr_rate(info, max_calls)
+    step = 1.0 / fps
+    known = known or {}
+    items: list[dict] = []
+    prev = prev or []
+    for page, first, last in pages or ocr_pages(info, fps):
+        if last < first:
+            continue
+        times = [round((first + i) / fps, 3) for i in range(last - first + 1)]
+        # start=0 (not 0.0) takes iter_frames' no-seek path, which is what the whole-video pass uses: seeking to
+        # 0 instead re-times the frames and picks different ones
+        frames = iter_frames(path, info, width, fps=fps, start=(first / fps) if first else 0,
+                             duration=(last - first + 1) / fps + 0.5)  # one frame past the page: a decode tail
+        try:
+            # every page's first frame is read for real: the pages are then independent of each other (any of
+            # them can come from the cache), at the cost of one extra OCR per 30 s of video
+            per_frame, prev_small, prev = _ocr_scan(itertools.islice(frames, len(times)), times, ocr, fresh=True,
+                                                    prev_small=prev_small, prev=prev, read=page not in known)
+        finally:
+            frames.close()  # type: ignore[attr-defined]
+        # one list per frame keeps the page boundary a plain slice, so the pages add up to the whole pass
+        got = known[page] if page in known else [it for frame in per_frame for it in frame]
+        items += got
+        if on_page is not None and page not in known:
+            on_page(page, first, last, got, step)
+    return items, step
 
 
 def _blocks(items: list[dict]) -> list[dict]:
@@ -1485,10 +1586,16 @@ def layer_name(e: dict) -> str:
 # ----------------------------------------------------------------------------- top level
 
 def analyze(path: str | Path, info: VideoInfo, cuts: list[float], out_dir: Path | None = None, ocr: bool = True,
-            speech: bool | None = None) -> dict:
+            speech: bool | None = None, ocr_items: list[dict] | None = None, ocr_step: float = 0.0) -> dict:
     """Whole-video packaging pass: text cues (subtitles / 花字 / titles / labels) and stickers. speech=False (no voice
-    in the audio) rules out keywords lighting up as they are said."""
-    items, step = ocr_pass(path, info) if ocr else ([], 0.0)
+    in the audio) rules out keywords lighting up as they are said.
+
+    ocr_items / ocr_step: the whole-video OCR reads, when the caller already has them (the step cache): the pass
+    then skips ocr_pass and works on these exactly as it would on a fresh read."""
+    if ocr_items is not None:
+        items, step = ocr_items, ocr_step
+    else:
+        items, step = ocr_pass(path, info) if ocr else ([], 0.0)
     cues = build_cues(items, step) if items else []
     for k, c in enumerate(sorted(cues, key=lambda c: (c["t0"], c["bbox"][1])), 1):
         c["id"] = f"text_{k:03d}"

@@ -283,7 +283,9 @@ def write_handoff(b: dict, bdir: Path, jobs: list[dict]) -> Path:
             pass  # the measured sizes stay; only the font-metric correction is lost
         ass = "remake/overlays_all.ass"
     plan = b.get("production_plan") or {}
-    executor = {j["shot"]: j["executor"] for j in jobs}
+    # every shot a job covers inherits that job's executor: a multi-shot unit has one primary shot
+    # (j["shot"]), and keying on that alone left its other shots on the keep_original default
+    executor = {i: j["executor"] for j in jobs for i in j["shots"]}
     shots = [{"index": sh["index"], "start": sh["start"], "end": sh["end"], "label": sh["base"]["label"],
               "first_frame": (sh.get("assets") or {}).get("first_frame"), "local": (sh.get("replication") or {}).get("local") or {},
               "executor": executor.get(sh["index"], "keep_original"), "next": _next_step(sh, plan), "needs": _needs(sh)}
