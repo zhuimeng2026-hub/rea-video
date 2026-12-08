@@ -314,6 +314,16 @@ def _infer_job(job: dict[str, Any], tail: str) -> tuple[str | None, int | None, 
 def _sync_job_status(job: dict[str, Any]) -> dict[str, Any]:
     """把文件推导出的终态回写一次；幂等，终态已落盘时连日志都不读。"""
     if job.get("status") in ("completed", "failed", "cancelled"):
+        # A job that was written as "completed" by an older build may still
+        # carry the placeholder exit code the dead-PID path used to leave
+        # behind (-1). That reads as a failure to whoever inspects the job,
+        # so a completed job always reports 0.
+        if job.get("status") == "completed" and job.get("exit_code") != 0:
+            job["exit_code"] = 0
+            try:
+                write_job(job)
+            except OSError:
+                pass
         return job
     tail = tail_log(job.get("log", ""), 40000)
     status, exit_code, summary = _infer_job(job, tail)

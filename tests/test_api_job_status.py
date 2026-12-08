@@ -136,3 +136,20 @@ def test_b2_watcher_dead_pid_and_log_has_summary(jobs_tmp):
     assert res["status"] == "completed"
     assert res["finished"] is not None
     assert api.read_job("job1")["exit_code"] == 0
+
+
+def test_b3_legacy_completed_job_reports_exit_code_zero(jobs_tmp):
+    """旧版本把死 PID 的任务写成 completed，却留下占位 exit_code=-1。
+
+    那个值读起来像失败；completed 的任务必须报 0。
+    """
+    make_job(jobs_tmp, with_json=True, pid=dead_pid(), status="completed")
+    # 模拟旧版本留下的痕迹
+    job = api.read_job("job1")
+    job["exit_code"] = -1
+    api.write_job(job)
+
+    res = api.op_get_job({"job_id": "job1"})
+    assert res["status"] == "completed"
+    assert res["exit_code"] == 0, "completed 的任务不该带失败语义的退出码"
+    assert api.read_job("job1")["exit_code"] == 0, "修正要落盘"
