@@ -1178,6 +1178,98 @@ def op_capabilities(params: dict[str, Any]) -> dict[str, Any]:
     return report
 
 
+_INSTALLABLE_EXTRAS = ("ocr", "asr")
+_INSTALL_MODULES = {"ocr": ("rapidocr_onnxruntime", "rapidocr"), "asr": ("sherpa_onnx",)}
+
+
+def _pip_available() -> bool:
+    try:
+        import pip  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def _extras_installed() -> dict[str, bool]:
+    """Re-probe after an install, same modules as `capabilities`, so the caller can refresh its status."""
+    import importlib.util as _util
+
+    return {
+        name: any(_util.find_spec(mod) is not None for mod in mods)
+        for name, mods in _INSTALL_MODULES.items()
+    }
+
+
+def op_install_extras(params: dict[str, Any]) -> dict[str, Any]:
+    """在本机 Python 环境里装可选依赖（OCR / ASR），给外部应用的一键安装按钮用。
+
+    参数白名单：只接受 ocr / asr 两个名字，不接受任意 pip 参数字符串——这条操作会被
+    MCP 暴露给模型，不能让模型拼命令。受管组件打包时剔除了 pip，所以先 ensurepip 引导；
+    Python 3.13 上 ocr extra 由 pyproject 的 marker 自动换成 rapidocr 3，这里只传名字。
+    """
+    raw = params.get("extras", "ocr,asr")
+    names = [x.strip().lower() for x in str(raw).split(",") if x.strip()]
+    if not names:
+        raise ApiError(E_INVALID_ARG, U("至少要装一项：ocr / asr", "select at least one extra: ocr / asr"), extras=raw)
+    bad = [x for x in names if x not in _INSTALLABLE_EXTRAS]
+    if bad:
+        raise ApiError(
+            E_INVALID_ARG,
+            U(f"只能安装 {', '.join(_INSTALLABLE_EXTRAS)}，收到 {', '.join(bad)}",
+              f"only {', '.join(_INSTALLABLE_EXTRAS)} can be installed, got {', '.join(bad)}"),
+            extras=raw, allowed=list(_INSTALLABLE_EXTRAS),
+        )
+    extras = ",".join(dict.fromkeys(names))
+
+    def run(args: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+        try:
+            return subprocess.run(
+                [sys.executable, "-m", *args],
+                cwd=str(project_root()), env=_subprocess_env(), capture_output=True,
+                text=True, encoding="utf-8", errors="replace", timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise ApiError(E_TIMEOUT, U(f"安装超时（{timeout}s）", f"install timed out after {timeout}s"), extras=extras) from exc
+        except OSError as exc:
+            raise ApiError(E_FAILED, U(f"安装起不来：{exc}", f"cannot start install: {exc}"), extras=extras) from exc
+
+    steps: list[str] = []
+    if not _pip_available():
+        # 受管组件只带标准库的 ensurepip，pip 被打包脚本排除；先自举，否则 install 必失败。
+        boot = run(["ensurepip", "--upgrade"], 180)
+        if boot.returncode != 0:
+            raise ApiError(
+                E_FAILED,
+                U("恢复 pip 失败，无法一键安装", "could not bootstrap pip for the install"),
+                extras=extras, step="ensurepip", stderr=(boot.stderr or "")[-800:],
+            )
+        steps.append("ensurepip")
+
+    cp = run(["pip", "install", "-e", f".[{extras}]"], 900)
+    if cp.returncode != 0:
+        raise ApiError(
+            E_FAILED,
+            U(f"安装失败（{extras}）", f"install failed ({extras})"),
+            extras=extras, step="pip_install", exit_code=cp.returncode,
+            stderr=(cp.stderr or "")[-1500:],
+        )
+    steps.append("pip_install")
+
+    import importlib
+    importlib.invalidate_caches()
+    result = _extras_installed()
+    missing = [x for x in names if not result.get(x)]
+    if missing:
+        raise ApiError(
+            E_FAILED,
+            U(f"装完了但检测不到：{', '.join(missing)}，请重新检测本机环境",
+              f"install finished but not detected: {', '.join(missing)}; recheck this machine"),
+            extras=extras, step="verify", missing=missing, installed=result, steps=steps,
+        )
+    return {"extras": extras, "installed": result, "steps": steps, "python": sys.version.split()[0],
+            "stdout": (cp.stdout or "")[-1500:]}
+
+
 # ----------------------------------------------------------------------------------------------
 # 操作目录
 # ----------------------------------------------------------------------------------------------
@@ -1499,6 +1591,14 @@ _register(Op(
     op_capabilities,
     "ffmpeg/ocr/asr/vlm/capsule_cinema_root",
     schema={"capsule_root": _p("string", "capsule-cinema 仓库路径")},
+))
+_register(Op(
+    "install_extras",
+    "在当前 Python 环境安装可选依赖（ocr / asr），供一键安装按钮使用；只能装白名单里的名字。",
+    {"extras": "要装的依赖，ocr / asr，逗号分隔；默认两个都装"},
+    op_install_extras,
+    "extras/installed/steps/python",
+    schema={"extras": _p("string", "要装的依赖名（ocr / asr，逗号分隔）", default="ocr,asr")},
 ))
 
 
