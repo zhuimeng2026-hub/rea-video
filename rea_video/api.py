@@ -1142,7 +1142,8 @@ def op_capabilities(params: dict[str, Any]) -> dict[str, Any]:
         report["media_tools"] = True
     # One probe per capability: the first module that imports wins, and a missing one must not stop the next
     # capability being probed (a single loop over all of them reported ocr and silently never looked at asr).
-    for mods, key in ((("rapidocr_onnxruntime", "rapidocr"), "ocr"), (("sherpa_onnx",), "asr")):
+    # The module names come from the shared dependency manifest (see _install_modules).
+    for key, mods in _install_modules().items():
         for mod in mods:
             try:
                 __import__(mod)
@@ -1179,7 +1180,34 @@ def op_capabilities(params: dict[str, Any]) -> dict[str, Any]:
 
 
 _INSTALLABLE_EXTRAS = ("ocr", "asr")
-_INSTALL_MODULES = {"ocr": ("rapidocr_onnxruntime", "rapidocr"), "asr": ("sherpa_onnx",)}
+
+# 依赖模块名的单一来源：video-component-deps.json 与本文件同仓库同提交，
+# 父仓库 utils/build-exe.ps1 的打包自检读的是同一份文件 → 结构上不存在漂移。
+#
+# 这里是兜底常量：文件缺失或损坏时用它，保证 capabilities 不会因为一个
+# 配置文件而崩（它是拆解弹窗每次打开都会调的探测接口）。
+_FALLBACK_INSTALL_MODULES = {"ocr": ("rapidocr_onnxruntime", "rapidocr"), "asr": ("sherpa_onnx",)}
+
+_DEPS_FILE_NAME = "video-component-deps.json"
+
+
+def _deps_file() -> Path:
+    """依赖模块清单：组件根（开发态与打包后布局一致）。"""
+    return project_root() / _DEPS_FILE_NAME
+
+
+def _install_modules() -> dict[str, tuple[str, ...]]:
+    """读依赖清单里的能力别名组；读不到就用兜底常量。"""
+    path = _deps_file()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        groups = data["components"]["rea-video"]["capabilities"]
+        resolved = {name: tuple(str(m) for m in mods) for name, mods in groups.items()}
+    except Exception:  # noqa: BLE001  清单缺失/损坏都不能让能力探测失败
+        return dict(_FALLBACK_INSTALL_MODULES)
+    if not resolved:
+        return dict(_FALLBACK_INSTALL_MODULES)
+    return resolved
 
 
 def _pip_available() -> bool:
@@ -1196,7 +1224,7 @@ def _extras_installed() -> dict[str, bool]:
 
     return {
         name: any(_util.find_spec(mod) is not None for mod in mods)
-        for name, mods in _INSTALL_MODULES.items()
+        for name, mods in _install_modules().items()
     }
 
 
