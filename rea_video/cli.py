@@ -364,6 +364,23 @@ def cmd_capsule(args) -> int:
     return 0
 
 
+def cmd_storyboard_export(args) -> int:
+    """Export a locked storyboard.json a capsule-cinema studio will read without re-planning."""
+    from .integrations.storyboard import export_storyboard, locked_storyboard_path
+
+    b = read_json(Path(args.breakdown).expanduser().resolve())
+    out = Path(args.out).expanduser().resolve() if args.out else Path(args.breakdown).expanduser().resolve().parent / "storyboard.json"
+    # CLI takes a file path directly (hand verification); the API takes a dir. Normalise to (dir, filename).
+    dest_dir, filename = out.parent, out.name
+    if filename != "storyboard.json":
+        # allow -o <dir> too: put storyboard.json inside it
+        dest_dir, filename = out, "storyboard.json"
+    path = locked_storyboard_path(dest_dir, filename)
+    export_storyboard(b, path.parent, lang=args.lang or "zh", keep_source_text=args.keep_source_text)
+    print(str(path))
+    return 0
+
+
 def _capsule_root(args, check: bool = True) -> Path:
     from .memory import capsule_root
 
@@ -1078,6 +1095,13 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("breakdown")
     c.add_argument("-o", "--out")
     c.set_defaults(func=cmd_capsule)
+
+    se = sub.add_parser("storyboard-export", help="把拆解结果导出成影棚认得的锁定分镜 storyboard.json")
+    se.add_argument("breakdown", help="breakdown.json 路径")
+    se.add_argument("-o", "--out", help="输出路径或目录；默认写在 breakdown.json 同级，文件名 storyboard.json")
+    se.add_argument("--lang", choices=LANGS, help="分镜提示词语言 zh / en")
+    se.add_argument("--keep-source-text", action="store_true", help="保留原片字幕/画面文案（默认去掉，避免带入个人信息）")
+    se.set_defaults(func=cmd_storyboard_export)
 
     r = sub.add_parser("remake-plan", help="把复刻方案的生成单元写成 capsule-cinema 任务（模型和要换的东西在 rea-video plan 里定）")
     r.add_argument("breakdown")

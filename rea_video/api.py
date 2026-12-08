@@ -951,6 +951,41 @@ def op_plan_remake(params: dict[str, Any]) -> dict[str, Any]:
     return view
 
 
+def op_storyboard_export(params: dict[str, Any]) -> dict[str, Any]:
+    """把 breakdown.json 的逐镜事实导出成影棚认得的锁定分镜 storyboard.json（给 Octop 的结构化分镜交接）。
+
+    out_dir 是拆解输出目录（含 breakdown.json）。返回的绝对路径落在影棚的 <capsule_root>/output/ 下、以
+    storyboard.json 结尾——这是 Octop 侧 storyboardPath 的路径守卫要求。契约是纯数据，不 import 影棚代码。
+    """
+    from .integrations.storyboard import export_storyboard
+    from .memory import capsule_root
+    from .util import read_json
+
+    out = resolve_path(_require(params, "out_dir"), must_exist=True, expect="dir")
+    breakdown = out / "breakdown.json"
+    if not breakdown.is_file():
+        raise ApiError(E_NOT_FOUND, U(f"目录里没有 breakdown.json：{out}", f"no breakdown.json in {out}"), out_dir=str(out))
+    b = read_json(breakdown)
+    root = capsule_root(str(params["capsule_root"]) if params.get("capsule_root") else None)
+    lang = _as_choice(params, "lang", LANGS, "zh") or "zh"
+    keep = _as_bool(params, "keep_source_text", False)
+    # keep the destination deterministic: same breakdown dir -> same path, so re-runs overwrite instead of piling up
+    import hashlib
+    import re
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "_", out.name)[:40] or "storyboard"
+    tag = hashlib.sha256(str(out).encode("utf-8")).hexdigest()[:8]
+    dest = root / "output" / f"rea_storyboard_{slug}_{tag}"
+    path = export_storyboard(b, dest, lang=lang, keep_source_text=keep)
+    return {
+        "path": str(path),
+        "output_path": str(path),
+        "out_dir": str(out),
+        "capsule_root": str(root),
+        "scene_count": len(b.get("shots") or []),
+        "next": "Pass this path to Capsule Cinema produce_video(storyboard_path=...); the Agno planner is skipped.",
+    }
+
+
 def op_list_models(params: dict[str, Any]) -> dict[str, Any]:
     """列出能力地图里的生成模型。"""
     from .plan import Planner
@@ -1347,6 +1382,20 @@ _register(Op(
         "generate": _p("string", "生成范围", enum=["ai", "all"]),
         "strategy": _p("string", "AI 视频生成模态",
                        enum=["auto", "edit", "remix", "keyframes", "frames", "text"]),
+    },
+))
+_register(Op(
+    "storyboard_export",
+    "把拆解结果导出成影棚认得的锁定分镜 storyboard.json（Octop 的结构化分镜交接）。",
+    {"out_dir": "拆解输出目录（含 breakdown.json，必填）", "capsule_root": "影棚仓库路径（可选）",
+     "lang": "分镜语言 zh / en，默认 zh", "keep_source_text": "是否保留原片字幕/画面文案，默认 false"},
+    op_storyboard_export,
+    "path/output_path/capsule_root/scene_count",
+    schema={
+        "out_dir": _p("string", "拆解输出目录（decompose 的 -o，含 breakdown.json）", required=True),
+        "capsule_root": _p("string", "capsule-cinema 仓库路径；默认取 prefs / $CAPSULE_CINEMA_ROOT"),
+        "lang": _p("string", "分镜提示词语言", default="zh", enum=list(LANGS)),
+        "keep_source_text": _p("boolean", "是否把原片的字幕和画面文案写进提示词（可能含个人信息，默认 false）", default=False),
     },
 ))
 _register(Op(
