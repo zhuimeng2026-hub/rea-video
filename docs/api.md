@@ -81,7 +81,7 @@ MCP 里失败会变成 `isError=true`，`message` 前面带错误码：`[not_fou
 
 ## 操作一览
 
-17 个操作。`rea-video api list` 或 MCP 的 `tools/list` 能拿到同样的信息（含完整参数类型）。
+18 个操作。`rea-video api list` 或 MCP 的 `tools/list` 能拿到同样的信息（含完整参数类型）。
 
 ### 拆解
 
@@ -119,6 +119,7 @@ MCP 里失败会变成 `isError=true`，`message` 前面带错误码：`[not_fou
 | --- | --- |
 | `plan_remake` | 按指定视频模型出复刻方案（报告第二部分）。 |
 | `list_models` | 列出能力地图里的生成模型。 |
+| `storyboard_export` | 把拆解结果导出成影棚认得的锁定分镜 storyboard.json（给 Octop 的结构化分镜交接）。 |
 
 ### 偏好
 

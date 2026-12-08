@@ -56,9 +56,10 @@ def _shot_copy(s: dict) -> str:
     return " / ".join(out[:6])
 
 
-def export_capsule_analysis(b: dict, out_path: Path, keep_source_text: bool = False) -> Path:
-    """Analyzer JSON for a capsule draft. A capsule is a reusable recipe, so by default it carries the source's form only:
-    no spoken or on-screen words, scene descriptions, or file path, any of which can name a brand, a person or a licence."""
+def capsule_analysis_data(b: dict, keep_source_text: bool = False) -> dict:
+    """Build the analyzer JSON data for a capsule draft. A capsule is a reusable recipe, so by default it carries the
+    source's form only: no spoken or on-screen words, scene descriptions, or file path, any of which can name a brand,
+    a person or a licence. Shared with the locked storyboard export so the two contracts never drift apart."""
     s = b["summary"]
     whole = dict(b.get("whole_video_vlm") or {})
     if not keep_source_text:
@@ -209,7 +210,12 @@ def export_capsule_analysis(b: dict, out_path: Path, keep_source_text: bool = Fa
         "rea_video": {"verdict": s["verdict"], "production_mix": s["production_mix"], "confidence": s["confidence"],
                       **({"source": b["source"]["path"]} if keep_source_text else {})},
     }
-    write_json(out_path, data)
+    return data
+
+
+def export_capsule_analysis(b: dict, out_path: Path, keep_source_text: bool = False) -> Path:
+    """Write the analyzer JSON for a capsule draft (see capsule_analysis_data)."""
+    write_json(out_path, capsule_analysis_data(b, keep_source_text))
     return out_path
 
 
@@ -253,7 +259,20 @@ def build_remake_jobs(b: dict, bdir: Path, capsule_root: Path) -> Path:
     return out
 
 
+# Handoff schema version negotiation (G3)
+#
+# The schema string is intentionally duplicated in the two independent releases (here and Capsule Cinema's
+# lib/src/remake_assembly.py): they must not share a Python package, so neither can import the other's constant.
+# Bump order is a contract, not a convenience:
+#   1. Capsule Cinema first: accept HANDOFF_SCHEMA plus the new version in its supported set.
+#   2. rea-video second: set HANDOFF_SCHEMA to the new version once the consumer is deployed.
+# Until step 2 the writer keeps emitting the old version; a consumer that only knows the new version must still
+# list the old one in its supported set. schema_compat below lets that consumer introspect what this writer can
+# speak, so a version drift becomes a clear message instead of an opaque AssemblyError.
 HANDOFF_SCHEMA = "rea_video.remake_handoff.v1"
+HANDOFF_SCHEMA_COMPAT = (
+    "rea_video.remake_handoff.v1",
+)
 
 
 def write_handoff(b: dict, bdir: Path, jobs: list[dict]) -> Path:
@@ -293,7 +312,8 @@ def write_handoff(b: dict, bdir: Path, jobs: list[dict]) -> Path:
     code = bdir / "code" / "remake.mp4"
     out = rdir / "handoff.json"
     api_opts = (plan.get("spec") or {}).get("api_params") or {}
-    write_json(out, {"schema": HANDOFF_SCHEMA, "width": w, "height": h, "fps": src["fps"], "duration": duration,
+    write_json(out, {"schema": HANDOFF_SCHEMA, "schema_compat": list(HANDOFF_SCHEMA_COMPAT),
+                     "width": w, "height": h, "fps": src["fps"], "duration": duration,
                      "has_audio": bool(src.get("has_audio")), "engine": plan.get("model"),
                      **({"model_options": api_opts} if api_opts else {}), "shots": shots,
                      "overlays": {"ass": ass, "stickers": stickers}, "code_video": "code/remake.mp4" if code.is_file() else None})

@@ -25,3 +25,37 @@ rea-video assemble out/ref/breakdown.json out/ref/remake/results.json
 - Code-rendered and screen-recorded shots: the source is kept by default (`keep_original`). To rebuild them, implement the report's text tracks and layout in Remotion.
 - To run part of a plan: `remake-run ... --only G2` (a generation unit), or `--only 2,5` / `--only shot_002` (the units containing those shots). If any shot produces no video, the command exits non-zero and the details are in results.json.
 - If capsule-cinema isn't at the default path (`~/code/github/capsule-cinema`), set it once with `rea-video prefs capsule_root <path>`, or pass `--capsule-root` every time. `remake-run` must use the same root as `remake-plan`.
+
+## Structured storyboard handoff (storyboard_export)
+
+Orchestrators such as Octop can hand the shot-level facts straight to the studio, without letting an LLM re-plan the storyboard:
+
+```bash
+# MCP tool name storyboard_export, payload only { out_dir }; CLI equivalent:
+rea-video api storyboard_export --out_dir out/ref --capsule_root $CC
+# for manual verification:
+rea-video storyboard-export out/ref/breakdown.json -o $CC/output/ref/storyboard.json
+```
+
+The returned `path` / `output_path` is absolute, under `$CC/output/rea_storyboard_<name>_<hash>/storyboard.json`,
+which satisfies the studio's "read only under its own output/" rule and Octop's `output/` prefix guard. Pass that
+path as `produce_video(storyboard_path=...)` and the studio takes the locked-storyboard route: it reads our shots,
+skips the Agno planner, and does not let the LLM re-time or re-order them. The document uses the structure the studio's
+`flow.py::_load_locked_storyboard()` validates (`storyboard[]` / `planning_results` / `reference_design`); per-shot
+facts are reused from `export_capsule_analysis()`, so there is no second JSON contract.
+
+## Paid tasks and resume
+
+`rea-video remake-run` now matches the studio's `lib/src/remake_runner.py` on resume: both use the same
+`task_fingerprint()` (sha256 of engine + params, ignoring `output_dir`), and `results.json` records `task_id` and
+`task_fingerprint` the moment the task is created (when the engine tool offers an `on_task_id` callback). On a rerun
+with a matching fingerprint, the `task_id` is passed back as `resume_task_id`, so **no paid task is submitted twice**.
+
+Both releases keep their own `HANDOFF_SCHEMA` string (`rea_video.remake_handoff.v1`); the two repos are independent
+distributions and do not share a Python package. Version bumps follow one order: **the studio accepts the old version
+first, rea-video publishes the new one second**. The handoff file carries both `schema` and `schema_compat` (the set of
+supported versions) so the consumer can introspect instead of failing with an opaque AssemblyError on version drift.
+
+> If remake-run goes through the studio's `scripts/remake_reference.py run` channel, prefer the studio runner
+> (`lib/src/remake_runner.py`) for paid tasks; it has the same capabilities and runs in the studio's own environment.
+

@@ -6,6 +6,8 @@ Writes results.json next to jobs.json; rea-video `assemble` consumes it."""
 from __future__ import annotations
 
 import argparse
+import hashlib
+import inspect
 import json
 import re
 import sys
@@ -17,6 +19,17 @@ _FALLBACK_ENGINE_ALIASES = {
     "gemini-omni-flash": "gemini-omni-1.2-flash",
     "veo-3.1": "veo3",
 }
+
+
+def task_fingerprint(engine: str, params: dict) -> str:
+    """Same algorithm as Capsule Cinema's remake_runner.task_fingerprint: engine + request, minus output_dir.
+
+    A saved task is resumed only for the same engine and the identical request. Mirrored here so a paid task
+    submitted by one runner can be resumed by the other without double billing.
+    """
+    data = json.dumps({"engine": engine, **{k: v for k, v in params.items() if k != "output_dir"}},
+                      sort_keys=True, default=str)
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
 
 def _resolve_engine_name(raw_engine: str, vgt) -> str:
@@ -179,19 +192,38 @@ def main() -> None:
         t0 = time.time()
         label = j["id"] if j.get("unit") else f"shot {j['shot']}"
         print(f"{label}: {j['params']['generation_type']} via {j['params']['engine']} ...", flush=True)
+        key = j["id"] if j.get("unit") else str(j["shot"])  # a unit's clip covers several shots: assemble splits it
+        before = results["results"].get(key) or {}
+        fingerprint = None
+
+        def keep_task(task_id: str) -> None:  # saved the moment the paid task exists, so a crash cannot lose it
+            results["results"][key] = {**before, "id": j["id"], "video": None,
+                                       "task_id": task_id, "task_fingerprint": fingerprint}
+            results_path.write_text(json.dumps(results, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+
         try:
             if j.get("unit"):  # a unit's references go straight to the engine's own tool
+                params = {k: v for k, v in j["params"].items() if k != "engine"}
                 eng_name = _resolve_engine_name(j["params"]["engine"], vgt)
                 eng_tool = vgt._tool_for_engine(eng_name)
-                p = _adapt_unit_params(eng_tool, j["params"], j.get("model_options"), j["id"])
+                fingerprint = task_fingerprint(eng_name, params)
+                accepts = inspect.signature(eng_tool._run).parameters
+                if "on_task_id" in accepts:
+                    params["on_task_id"] = keep_task
+                    if before.get("task_id") and before.get("task_fingerprint") == fingerprint:
+                        params["resume_task_id"] = before["task_id"]
+                        print("  resuming the saved task, no new submission", flush=True)
+                p = _adapt_unit_params(eng_tool, params, j.get("model_options"), j["id"])
                 res = eng_tool._run(**p)
             else:
                 res = tool._run(**j["params"])
         except Exception as exc:  # keep going, record the failure
             res = {"error": str(exc)}
         video = _video_path(res)
-        key = j["id"] if j.get("unit") else str(j["shot"])  # a unit's clip covers several shots: assemble splits it
+        resumable = isinstance(res, dict) and res.get("resumable") and res.get("task_id")
         results["results"][key] = {"id": j["id"], "video": video, "raw": res if not video else None,
+                                   **({"task_id": res["task_id"], "task_fingerprint": fingerprint}
+                                      if resumable and not video else {}),
                                    "seconds": round(time.time() - t0, 1), "trim_to": j["trim_to"],
                                    **({k: j[k] for k in ("unit", "part", "parts", "shots")} if j.get("unit") else {})}
         results_path.write_text(json.dumps(results, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
