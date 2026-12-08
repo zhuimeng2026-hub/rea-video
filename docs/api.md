@@ -219,8 +219,12 @@ Windows 上 `command` 是 `.venv\Scripts\python.exe`。
 - **不返回大文件**：`get_breakdown` 只给摘要和逐镜的紧凑列表，不返回几十万字的 `breakdown.json` 全文；
   要细节用 `get_pack` 按主题读拆片包（`video/timeline.md`、`video/sound.md` 等）。
 - **长任务**：`start_breakdown` 立刻返回 `job_id`，拆解在后台跑。任务状态存在 `.mcp_jobs/`（已 gitignore）。
-  服务进程被关掉后，任务记录还在，下次 `get_job` 会发现进程已经不在并把状态标成 failed。
-- **幂等**：除了 `correct_shot`（会记入记忆）和 `set_pref`，读类操作不改状态。
+  状态判定以**日志尾部的最终 JSON**和**产物目录完整性**为准，不依赖子进程 PID 是否存活：
+  MCP server 重启后监视线程会消失，子进程可能还在跑，PID 也可能被复用。
+  `get_job` / `list_jobs` 每次查询都会按这套证据推导并幂等回写，因此重启前后结论一致。
+  只有日志无最终 JSON、产物也不完整、且 PID 已死时才判 `failed`。
+- **幂等**：除了 `correct_shot`（会记入记忆）和 `set_pref`，读类操作不改状态；
+  唯一例外是 `get_job` / `list_jobs` 把推导出的终态回写一次（已是终态则不再写）。
 - **`find_moments` 要调两次**：没配 VLM 时第一次返回 `status: "waiting"` 和要看的图，
   智能体看完把答案写进 waiting 文件，再调一次同样的操作就出结果。
 - **缓存是纯优化**：`<out_dir>/.cache/` 存着人声分离 / 语音识别 / 整片 OCR 的中间结果，重跑同一条视频

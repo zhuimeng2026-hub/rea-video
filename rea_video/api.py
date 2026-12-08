@@ -223,6 +223,7 @@ def list_jobs() -> list[dict[str, Any]]:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (ValueError, OSError):
             continue
+        data = _sync_job_status(data)
         out.append({"job_id": data.get("id"), "status": data.get("status"), "video": data.get("video"),
                     "out_dir": data.get("out"), "started": data.get("started"), "finished": data.get("finished")})
     return out
@@ -269,6 +270,64 @@ def _pid_alive(pid: int | None) -> bool:
         return True
     except OSError:
         return False
+
+
+# 一次拆解真正写出的收尾产物：breakdown.json 与两份报告。日志尾部 JSON 之外，这是另一个
+# 独立信号——即便日志被截断，产物齐全也说明任务确实跑完了。
+_FINAL_ARTIFACTS = ("breakdown.json", "report.html", "report.md")
+
+
+def _artifacts_complete(out: str | None) -> bool:
+    if not out:
+        return False
+    root = Path(out)
+    return all((root / name).is_file() for name in _FINAL_ARTIFACTS)
+
+
+def _decompose_summary(tail: str) -> dict[str, Any] | None:
+    """日志尾部 CLI 成功时打印的 JSON；必须带 verdict/shots 才算最终摘要，避免误认进度 JSON。"""
+    obj = last_json_object(tail)
+    if not isinstance(obj, dict):
+        return None
+    # decompose 的成功 JSON 带 out/verdict/shots/report；VLM 的中间输出没有这四个键。
+    if not all(k in obj for k in ("out", "verdict", "shots", "report")):
+        return None
+    return obj
+
+
+def _infer_job(job: dict[str, Any], tail: str) -> tuple[str | None, int | None, dict[str, Any] | None]:
+    """从日志与产物推导终态。返回 (status, exit_code, summary)；running 时全为 None。
+
+    判定顺序刻意不把 PID 存活当充分条件：重启后 PID 可能已被复用，也可能与任务脱钩。
+    只有「日志里有最终 JSON」或「产物目录完整」才认 completed；反之只有 PID 已死且
+    两个信号都没有才认 failed。否则继续 running。
+    """
+    summary = _decompose_summary(tail)
+    done = summary is not None or _artifacts_complete(job.get("out"))
+    if done:
+        return "completed", 0, summary
+    if not _pid_alive(job.get("pid")):
+        return "failed", job.get("exit_code") if job.get("exit_code") is not None else -1, None
+    return None, None, None
+
+
+def _sync_job_status(job: dict[str, Any]) -> dict[str, Any]:
+    """把文件推导出的终态回写一次；幂等，终态已落盘时连日志都不读。"""
+    if job.get("status") in ("completed", "failed", "cancelled"):
+        return job
+    tail = tail_log(job.get("log", ""), 40000)
+    status, exit_code, summary = _infer_job(job, tail)
+    if status is None:
+        return job
+    job.update(status=status, exit_code=exit_code, finished=time.time(), summary=summary)
+    if status == "failed":
+        job["error"] = (tail[-2000:] or U("进程意外退出", "process exited unexpectedly")).strip()
+    try:
+        write_job(job)
+    except OSError:
+        # 查询路径不该因为写失败而崩掉；内存里的结果仍返回，下次再试。
+        pass
+    return job
 
 
 def _subprocess_env() -> dict[str, str]:
@@ -464,14 +523,19 @@ def op_start_breakdown(params: dict[str, Any]) -> dict[str, Any]:
 
 
 def _watch_job(job_id: str, proc: subprocess.Popen, log_path: Path) -> None:
-    """后台线程：等子进程结束，把状态和摘要写回 job 文件。"""
+    """后台线程：等子进程结束，把状态和摘要写回 job 文件。
+
+    这是正常路径的快车道；MCP server 被杀后线程消失也不影响，查询侧会按同样的证据推导。
+    """
     try:
         rc = proc.wait()
         job = read_job(job_id)
         tail = tail_log(log_path, 40000)
-        summary = last_json_object(tail)
-        job.update(status="completed" if rc == 0 else "failed", exit_code=rc, finished=time.time(), summary=summary)
-        if rc != 0:
+        summary = _decompose_summary(tail)
+        if rc == 0 or summary is not None or _artifacts_complete(job.get("out")):
+            job.update(status="completed", exit_code=0, finished=time.time(), summary=summary)
+        else:
+            job.update(status="failed", exit_code=rc, finished=time.time(), summary=summary)
             job["error"] = (tail[-2000:] or f"exit code {rc}").strip()
         write_job(job)
     except Exception as exc:  # noqa: BLE001  监视线程不能静默死掉
@@ -489,16 +553,9 @@ def op_get_job(params: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(job_id, str):
         raise ApiError(E_INVALID_ARG, U("参数 job_id 必须是字符串", "argument job_id must be a string"), argument="job_id")
     job = read_job(job_id)
-    status = job.get("status")
-    if status == "running" and not _pid_alive(job.get("pid")):
-        # 进程已经不在了（可能上次运行时服务被关掉了），但状态还停在 running
-        tail = tail_log(job.get("log", ""), 40000)
-        summary = last_json_object(tail)
-        job.update(status="completed" if summary else "failed", exit_code=job.get("exit_code") or -1,
-                   finished=time.time(), summary=summary)
-        if job["status"] == "failed":
-            job["error"] = (tail[-2000:] or U("进程意外退出", "process exited unexpectedly")).strip()
-        write_job(job)
+    # 状态以日志尾部的最终 JSON / 产物为准，不依赖进程是否还活着：MCP server 重启后
+    # 监视线程没了、子进程也可能还在跑，这条推导是唯一可靠的真相来源。
+    job = _sync_job_status(job)
     result = {k: job.get(k) for k in ("id", "status", "video", "out", "exit_code", "started", "finished", "error", "summary")}
     result["log_tail"] = tail_log(job.get("log", ""))
     result["artifacts"] = _artifacts(Path(job.get("out", "")))

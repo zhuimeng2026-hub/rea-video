@@ -14,4 +14,7 @@
   - 开发环境：`pip install -e ".[ocr,dev]"`（dev 带 pytest 和 jsonschema，测试和能力地图校验要用）
   - 规则改动后跑 `python3 -m pytest -q` 和 `rea-video eval eval/labels.yaml` / `eval/holdout*.yaml`，结果更新到 `eval/RESULTS.md`
   - 能力地图改完跑 `python3 scripts/validate_capabilities.py --matrix`
+- 后台任务（`start_breakdown` / `get_job`）的状态**以日志尾部的最终 JSON 和产物目录为准**，
+  不以子进程 PID 是否存活为准：MCP server 重启后监视线程会消失，PID 也可能与任务脱钩。
+  PID 只作辅助信号——只有「日志有最终 JSON」或「产物齐全」才判 `completed`。
 - 不要提交任何密钥；VLM 配置通过 `--env-file` 读取。
