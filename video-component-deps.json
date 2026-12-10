@@ -1,0 +1,26 @@
+{
+  "schema": "octop-video-component-deps/1",
+  "description": "Single source of truth for the rea-video component's Python module names. Each entry under capabilities is an alias group: ANY one importable module means the capability is available. This declaratively covers the Python version split (3.12 ships rapidocr_onnxruntime, 3.13 ships rapidocr) so neither consumer needs a version check. Read by rea_video/api.py at runtime for capability probing, and by the parent repo's utils/build-exe.ps1 for the package self-check.",
+  "components": {
+    "rea-video": {
+      "required": [
+        "numpy",
+        "cv2",
+        "onnxruntime",
+        "videomd",
+        "mcp",
+        "PIL",
+        "yaml"
+      ],
+      "capabilities": {
+        "ocr": [
+          "rapidocr_onnxruntime",
+          "rapidocr"
+        ],
+        "asr": [
+          "sherpa_onnx"
+        ]
+      }
+    }
+  }
+}
