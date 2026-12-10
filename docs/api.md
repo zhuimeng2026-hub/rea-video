@@ -90,7 +90,7 @@ MCP 里失败会变成 `isError=true`，`message` 前面带错误码：`[not_fou
 | `probe_video` | 读容器元数据和来源线索。快，不做拆解——先用它确认文件能读。 |
 | `start_breakdown` | 启动完整拆解（后台跑）。返回 `job_id` 和 `cache_dir`。 |
 | `get_job` | 查任务状态、进度、各步缓存命中情况、摘要、已产出的文件。 |
-| `list_jobs` | 列出所有后台任务。 |
+| `list_jobs` | 列出用户发起的后台任务；`include_test=true` 时连仓库自测任务一起列。 |
 | `cancel_job` | 停掉正在跑的任务。 |
 | `get_breakdown` | 读拆解结果摘要（结论、逐镜分类和置信度、复刻方案、产物路径）。 |
 | `list_pack` | 列出拆片包里的文件和大概 token 数。 |
@@ -224,6 +224,12 @@ Windows 上 `command` 是 `.venv\Scripts\python.exe`。
   MCP server 重启后监视线程会消失，子进程可能还在跑，PID 也可能被复用。
   `get_job` / `list_jobs` 每次查询都会按这套证据推导并幂等回写，因此重启前后结论一致。
   只有日志无最终 JSON、产物也不完整、且 PID 已死时才判 `failed`。
+- **拆解历史只列真实任务**：`list_jobs` 默认只返回用户任务，仓库自带的冒烟测试任务不出现在 UI 的
+  「拆解历史」里；每条记录带 `kind`：`user`（用户任务）/ `test`（仓库自测任务）。
+  传 `include_test=true` 时两类都返回，供开发者排查。存量记录没有 `kind` 字段，按路径分段回推：
+  `video` 路径里含 `docs/cases/videos` 段，或 `out` 落在仓库 `out/` 下且目录名含 `smoke`，判为 `test`；
+  其余判为 `user`。判据不看文件名是否含中文，也不要求路径在当前仓库目录下——用户可能传英文名真视频，
+  仓库也可能被挪位置。`get_job` 不受影响，测试任务仍可按 id 查到。
 - **幂等**：除了 `correct_shot`（会记入记忆）和 `set_pref`，读类操作不改状态；
   唯一例外是 `get_job` / `list_jobs` 把推导出的终态回写一次（已是终态则不再写）。
 - **`find_moments` 要调两次**：没配 VLM 时第一次返回 `status: "waiting"` 和要看的图，

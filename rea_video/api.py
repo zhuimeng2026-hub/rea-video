@@ -215,7 +215,39 @@ def write_job(job: dict[str, Any]) -> None:
     _job_path(job["id"]).write_text(json.dumps(job, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def list_jobs() -> list[dict[str, Any]]:
+def _job_kind(job: dict[str, Any]) -> str:
+    """判定一条任务记录的来源：`"user"`（用户真实任务）或 `"test"`（仓库自测任务）。
+
+    新记录带 `kind` 字段，直接采信；存量记录没有这个字段，只能按路径回推。
+
+    判据用**路径分段**而不是「文件名里有没有中文」：中文文件名既不是用户任务的
+    充分条件也不是必要条件——用户完全可能传英文名的真视频，那条必须照常显示。
+    真正的信号是「视频来自本仓自带的测试素材、输出落在本仓的 smoke 目录」。
+    同样不能用 `project_root()` 做前缀匹配：仓库会被挪位置 / 改名，存量记录里的
+    旧路径（`C:\\rea-video\\...`）和当前 checkout 不在一处，前缀匹配会漏判。
+    路径分段匹配（分隔符归一成 `/`）不受盘符和仓库所在位置影响。
+    """
+    kind = job.get("kind")
+    if kind in ("user", "test"):
+        return kind
+
+    video = str(job.get("video") or "").replace("\\", "/")
+    out = str(job.get("out") or "").replace("\\", "/")
+    if "/docs/cases/videos/" in f"/{video}/":
+        return "test"
+    # 输出必须落在本仓的 out/ 下，且目录名含 smoke —— 避免误伤名字里带 smoke 的用户视频。
+    # 同样按路径分段找 repo/out/：仓库挪位置后旧的 out 路径仍能被认出来。
+    repo = project_root().name
+    parts = [part for part in out.split("/") if part]
+    if repo in parts:
+        tail = parts[parts.index(repo) + 1:]
+        if tail and tail[0] == "out" and any("smoke" in part.lower() for part in tail[1:]):
+            return "test"
+    return "user"
+
+
+def list_jobs(*, include_test: bool = False) -> list[dict[str, Any]]:
+    """列出后台任务；默认只列用户任务，`include_test=true` 时把仓库自测任务也带上。"""
     jobs_dir().mkdir(parents=True, exist_ok=True)
     out: list[dict[str, Any]] = []
     for path in sorted(jobs_dir().glob("*.json")):
@@ -224,8 +256,12 @@ def list_jobs() -> list[dict[str, Any]]:
         except (ValueError, OSError):
             continue
         data = _sync_job_status(data)
+        kind = _job_kind(data)
+        if kind == "test" and not include_test:
+            continue
         out.append({"job_id": data.get("id"), "status": data.get("status"), "video": data.get("video"),
-                    "out_dir": data.get("out"), "started": data.get("started"), "finished": data.get("finished")})
+                    "out_dir": data.get("out"), "kind": kind,
+                    "started": data.get("started"), "finished": data.get("finished")})
     return out
 
 
@@ -517,6 +553,7 @@ def op_start_breakdown(params: dict[str, Any]) -> dict[str, Any]:
         "finished": None,
         "exit_code": None,
         "summary": None,
+        "kind": "user",  # 经本接口起的都是用户任务；仓库自测脚本不写 .mcp_jobs，存量测试记录靠 _job_kind 回推
     }
     write_job(job)
     threading.Thread(target=_watch_job, args=(job_id, proc, log_path), daemon=True).start()
@@ -575,9 +612,10 @@ def op_get_job(params: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def op_list_jobs(_params: dict[str, Any]) -> dict[str, Any]:
-    """列出所有后台任务。"""
-    return {"jobs": list_jobs()}
+def op_list_jobs(params: dict[str, Any]) -> dict[str, Any]:
+    """列出后台任务；默认只列用户任务，include_test=true 时连仓库自测任务一起列。"""
+    include_test = _as_bool(params, "include_test", False)
+    return {"jobs": list_jobs(include_test=include_test)}
 
 
 def op_cancel_job(params: dict[str, Any]) -> dict[str, Any]:
@@ -1326,10 +1364,11 @@ _register(Op(
 ))
 _register(Op(
     "list_jobs",
-    "列出所有后台拆解任务。",
-    {},
+    "列出后台拆解任务；默认只列用户任务，include_test=true 时连仓库自测任务一起列。",
+    {"include_test": "是否把仓库自测任务也列出来，默认 false"},
     op_list_jobs,
-    "jobs[]",
+    "jobs[]（每条带 kind: user / test）",
+    schema={"include_test": _p("boolean", "是否包含仓库自测任务（默认 false，只列用户任务）", default=False)},
 ))
 _register(Op(
     "cancel_job",
