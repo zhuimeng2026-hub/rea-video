@@ -96,6 +96,7 @@ MCP 里失败会变成 `isError=true`，`message` 前面带错误码：`[not_fou
 | `list_pack` | 列出拆片包里的文件和大概 token 数。 |
 | `get_pack` | 读拆片包里的一个文件。 |
 | `capabilities` | 看这次环境有没有 ffmpeg / OCR / ASR / VLM。 |
+| `install_extras` | 在本机 Python 环境装可选依赖：`extras=ocr,asr`（默认）。只接受白名单名字，不接任意命令；受管组件里 pip 被剔除时先自动 `ensurepip`。装完复核模块，失败返回稳定 `code`。 |
 
 ### 缓存
 
